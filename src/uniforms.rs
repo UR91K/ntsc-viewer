@@ -1,23 +1,31 @@
 use bytemuck::{Pod, Zeroable};
 
-pub const NTSC_PHASE_FLIP_HZ: f32 = 29.97002997;
+pub const NTSC_PHASE_FLIP_HZ: f32 = 30000 as f32 / 1001 as f32;
+// pub const NTSC_PHASE_FLIP_HZ: f32 = 101 as f32;
 pub const CHROMA_MOD_FREQ: f32 = 4.0 * std::f32::consts::PI / 15.0;
-const COMPOSITE_MIX_ROW0: [f32; 4] = [1.0, 1.0, 1.0, 0.0];
-const COMPOSITE_MIX_ROW1: [f32; 4] = [1.0, 2.0, 0.0, 0.0];
-const COMPOSITE_MIX_ROW2: [f32; 4] = [1.0, 0.0, 2.0, 0.0];
 
-/// Fixed composite-sample density, independent of source image resolution.
+// Cross-talk knobs: how much luma bleeds into chroma (ARTIFACTING) and how
+// much chroma bleeds into luma (FRINGING) during composite encode. 0.0 turns
+// the corresponding bleed off (closer to S-Video); 1.0 is full composite
+// cross-talk.
+pub const ARTIFACTING: f32 = 0.5;
+pub const FRINGING: f32 = 0.5;
+
+const BRIGHTNESS: f32 = 1.0;
+const SATURATION: f32 = 1.0;
+
+const COMPOSITE_MIX_ROW0: [f32; 4] = [BRIGHTNESS, FRINGING, FRINGING, 0.0];
+const COMPOSITE_MIX_ROW1: [f32; 4] = [ARTIFACTING, 2.0 * SATURATION, 0.0, 0.0];
+const COMPOSITE_MIX_ROW2: [f32; 4] = [ARTIFACTING, 0.0, 2.0 * SATURATION, 0.0];
+
+/// Fixed composite-sample density ceiling, independent of source resolution.
 ///
 /// CHROMA_MOD_FREQ = 4pi/15 rad/sample already implies a fixed 7.5
 /// samples-per-subcarrier-cycle ratio (2pi / (15/2) = 4pi/15). Real NTSC has
 /// exactly 227.5 subcarrier cycles per scanline (Fsc/FH = 455/2), so a full
 /// scanline at this ratio is 7.5 * 227.5 = 1706.25 samples. Applying the
 /// standard ITU-R BT.601 active-line fraction (720/858) gives the active
-/// (picture, non-blanking) sample count below. This is the sample density the
-/// existing 32-tap FIR filter and CHROMA_MOD_FREQ are implicitly tuned for;
-/// previously it was (incorrectly) re-derived from source image width instead
-/// of being fixed, which is why the NTSC look changed strength with input
-/// resolution.
+/// (picture, non-blanking) sample count below.
 pub const COMPOSITE_ACTIVE_SAMPLES: u32 = 1432;
 
 /// The decode pass's FIR filter reaches TAPS samples either side. Padding the
@@ -25,6 +33,45 @@ pub const COMPOSITE_ACTIVE_SAMPLES: u32 = 1432;
 /// content past each edge means the filter never has to read a flat
 /// clamped/discontinuous edge for any sample that ends up visible after crop.
 pub const MARGIN_SAMPLES: u32 = 32;
+
+/// For a given source image width, decide how many active composite samples
+/// to encode at, and whether the encode pass should hard-hold each source
+/// pixel (native) or resample it into the fixed grid (capped).
+///
+/// The classic dot-crawl/chroma-fringe look depends on each source pixel
+/// producing a genuinely sharp (unblurred) transition in the composite
+/// signal - that's what beats against the continuously-advancing subcarrier
+/// phase to make the characteristic rainbow pattern. Pre-blurring source
+/// pixels via a general resample (needed for arbitrary-width sources) kills
+/// that effect. So: when a source image's exact 4x-native width already fits
+/// under the fixed ceiling (i.e. classic/retro resolutions), reproduce the
+/// original shader's exact behavior - composite width = width * 4, sampled
+/// with hard point/nearest reads, one-to-one with source pixels. Only once
+/// the source is wider than that native range do we fall back to the fixed
+/// COMPOSITE_ACTIVE_SAMPLES grid with a filtered (non-aliasing) resample -
+/// past that point there's no native pixel grid to preserve anyway.
+pub enum EncodeMode {
+    /// composite width == source width * 4, exact per-pixel correspondence.
+    Native,
+    /// composite width is fixed at COMPOSITE_ACTIVE_SAMPLES, source is
+    /// resampled (filtered) into it.
+    FixedGrid,
+}
+
+pub fn encode_mode(source_width: u32) -> EncodeMode {
+    if source_width * 4 <= COMPOSITE_ACTIVE_SAMPLES {
+        EncodeMode::Native
+    } else {
+        EncodeMode::FixedGrid
+    }
+}
+
+pub fn active_samples_for(source_width: u32) -> u32 {
+    match encode_mode(source_width) {
+        EncodeMode::Native => source_width * 4,
+        EncodeMode::FixedGrid => COMPOSITE_ACTIVE_SAMPLES,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -54,24 +101,39 @@ pub struct NtscDecodeUniforms {
     _pad0: f32,
 }
 
-/// Composite texture width (includes the margin padding), fixed regardless
-/// of source image resolution.
-pub fn composite_width_padded() -> u32 {
-    COMPOSITE_ACTIVE_SAMPLES + 2 * MARGIN_SAMPLES
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct NtscResampleUniforms {
+    decoded_size: [f32; 2],
+    target_size: [f32; 2],
 }
 
-pub fn build_encode_uniforms(h: u32, elapsed_ms: f64) -> NtscEncodeUniforms {
+/// Composite texture width (includes the margin padding) for a given active
+/// sample count.
+pub fn composite_width_padded(active_samples: u32) -> u32 {
+    active_samples + 2 * MARGIN_SAMPLES
+}
+
+/// The two-phase alternation is driven purely by which of the two phase
+/// positions (0 or 1) a given moment in time falls on — this computes that
+/// from an elapsed-time value. Pass an explicit 0.0/1.0 directly to
+/// build_encode_uniforms instead of this when you want a specific phase
+/// regardless of time (e.g. capturing both phases as stills).
+pub fn frame_phase_at(elapsed_ms: f64) -> f32 {
     let elapsed_seconds = (elapsed_ms * 0.001) as f32;
-    let frame_phase = (elapsed_seconds * NTSC_PHASE_FLIP_HZ).floor().rem_euclid(2.0);
-    let padded = composite_width_padded();
+    (elapsed_seconds * NTSC_PHASE_FLIP_HZ).floor().rem_euclid(2.0)
+}
+
+pub fn build_encode_uniforms(active_samples: u32, h: u32, frame_phase: f32) -> NtscEncodeUniforms {
+    let padded = composite_width_padded(active_samples);
     NtscEncodeUniforms {
-        source_size: [COMPOSITE_ACTIVE_SAMPLES as f32, h as f32],
+        source_size: [active_samples as f32, h as f32],
         output_size: [padded as f32, h as f32],
         frame_phase,
         chroma_mod_freq: CHROMA_MOD_FREQ,
         source_uv: [
-            padded as f32 / COMPOSITE_ACTIVE_SAMPLES as f32,
-            -(MARGIN_SAMPLES as f32) / COMPOSITE_ACTIVE_SAMPLES as f32,
+            padded as f32 / active_samples as f32,
+            -(MARGIN_SAMPLES as f32) / active_samples as f32,
         ],
         mix_row0: COMPOSITE_MIX_ROW0,
         mix_row1: COMPOSITE_MIX_ROW1,
@@ -79,15 +141,27 @@ pub fn build_encode_uniforms(h: u32, elapsed_ms: f64) -> NtscEncodeUniforms {
     }
 }
 
-pub fn build_decode_uniforms(h: u32) -> NtscDecodeUniforms {
-    let padded = composite_width_padded();
+pub fn build_decode_uniforms(active_samples: u32, h: u32) -> NtscDecodeUniforms {
+    let padded = composite_width_padded(active_samples);
     NtscDecodeUniforms {
         source_size: [padded as f32, h as f32],
         crop: [
-            COMPOSITE_ACTIVE_SAMPLES as f32 / padded as f32,
+            active_samples as f32 / padded as f32,
             MARGIN_SAMPLES as f32 / padded as f32,
         ],
         gamma_exp: 1.1,
         _pad0: 0.0,
+    }
+}
+
+pub fn build_resample_uniforms(
+    decoded_w: u32,
+    decoded_h: u32,
+    target_w: f32,
+    target_h: f32,
+) -> NtscResampleUniforms {
+    NtscResampleUniforms {
+        decoded_size: [decoded_w as f32, decoded_h as f32],
+        target_size: [target_w, target_h],
     }
 }

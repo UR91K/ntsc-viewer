@@ -5,26 +5,48 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::bytes_of;
-use uniforms::{build_decode_uniforms, build_encode_uniforms};
+use uniforms::{build_decode_uniforms, build_encode_uniforms, build_resample_uniforms};
 use wgpu::util::DeviceExt;
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const ENCODE_SHADER: &str = include_str!("gpu_renderer_ntsc_encode.wgsl");
 const DECODE_SHADER: &str = include_str!("gpu_renderer_ntsc_decode.wgsl");
 const BLIT_SHADER: &str = include_str!("gpu_renderer_blit.wgsl");
+const VRESAMPLE_SHADER: &str = include_str!("gpu_renderer_ntsc_vresample.wgsl");
+const SMOOTH_RESAMPLE_SHADER: &str = include_str!("gpu_renderer_ntsc_resample_smooth.wgsl");
 
 struct ImageResources {
     width: u32,
     height: u32,
+    active_samples: u32,
+    source_path: PathBuf,
     encode_uniform_buffer: wgpu::Buffer,
+    // Stage-1 resample uniform (decoded_size, target_size = (line_width,
+    // block_height)) - written every frame in render() since it depends on
+    // the current window size.
+    resample_uniform_buffer: wgpu::Buffer,
+    decoded_width: u32,
     encode_bind_group: wgpu::BindGroup,
     decode_bind_group: wgpu::BindGroup,
     blit_bind_group: wgpu::BindGroup,
     composite_view: wgpu::TextureView,
     decoded_view: wgpu::TextureView,
+}
+
+/// The intermediate "hard scanline" texture stage 1 renders into and stage 2
+/// downscales from (see gpu_renderer_blit.wgsl / gpu_renderer_ntsc_vresample.wgsl).
+/// Sized to the current window's letterboxed viewport, so it's recreated
+/// whenever that size changes.
+struct LineTexture {
+    width: u32,
+    block_height: u32,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    uniform_buffer: wgpu::Buffer,
 }
 
 struct Gpu {
@@ -34,14 +56,20 @@ struct Gpu {
     surface_config: wgpu::SurfaceConfiguration,
 
     sampler: wgpu::Sampler,
-    mirror_sampler: wgpu::Sampler,
+    mirror_sampler_nearest: wgpu::Sampler,
+    mirror_sampler_linear: wgpu::Sampler,
     post_bind_group_layout: wgpu::BindGroupLayout,
     blit_bind_group_layout: wgpu::BindGroupLayout,
     encode_pipeline: wgpu::RenderPipeline,
     decode_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
+    vresample_pipeline: wgpu::RenderPipeline,
+    smooth_pipeline: wgpu::RenderPipeline,
+    vresample_pipeline_capture: wgpu::RenderPipeline,
+    smooth_pipeline_capture: wgpu::RenderPipeline,
 
     image: Option<ImageResources>,
+    line_texture: Option<LineTexture>,
     start_time: Instant,
 }
 
@@ -106,12 +134,30 @@ impl Gpu {
         // cancellation the filter relies on and rings a visible color fringe at
         // the frame edges. MirrorRepeat reflects the near-edge content back
         // instead, giving the filter real (if reflected) variation to work with.
-        // The encode pass now resamples an arbitrary-width source image into a
-        // fixed-density composite sample grid (COMPOSITE_ACTIVE_SAMPLES), so this
-        // is a real resize rather than an exact 1:4 correspondence — linear
-        // filtering avoids aliasing/blockiness for both up- and down-sampling.
-        let mirror_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ntsc_viewer_mirror_sampler"),
+        //
+        // Used for: the encode pass's source-image read when the source is at
+        // "native" density (its own 4x width already fits the composite
+        // budget - hard per-pixel holds are what produce the dot-crawl/chroma
+        // fringe look), and the decode pass's FIR taps (which must read exact,
+        // unfiltered composite samples - filtering here would corrupt the
+        // filter's coefficients via double-filtering).
+        let mirror_sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ntsc_viewer_mirror_sampler_nearest"),
+            address_mode_u: wgpu::AddressMode::MirrorRepeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        // Used only for the encode pass's source-image read when the source
+        // is wider than the fixed composite budget and must be genuinely
+        // resampled (not just held) into it - linear filtering here avoids
+        // ordinary luma aliasing/moire on that downsample.
+        let mirror_sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ntsc_viewer_mirror_sampler_linear"),
             address_mode_u: wgpu::AddressMode::MirrorRepeat,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
@@ -174,6 +220,16 @@ impl Gpu {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
 
@@ -196,7 +252,40 @@ impl Gpu {
             "blit",
             BLIT_SHADER,
             &blit_bind_group_layout,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let vresample_pipeline = create_post_pipeline(
+            &device,
+            "vresample",
+            VRESAMPLE_SHADER,
+            &blit_bind_group_layout,
             surface_format,
+        );
+        let smooth_pipeline = create_post_pipeline(
+            &device,
+            "smooth_resample",
+            SMOOTH_RESAMPLE_SHADER,
+            &blit_bind_group_layout,
+            surface_format,
+        );
+        // Capture (F10 PNG export) renders to an offscreen Rgba8UnormSrgb
+        // texture rather than the swapchain, whose format can be something
+        // else (e.g. Bgra8UnormSrgb) depending on platform/adapter — a render
+        // pipeline's color target format must exactly match the attachment
+        // it's used with, so these need their own copies of the same shaders.
+        let vresample_pipeline_capture = create_post_pipeline(
+            &device,
+            "vresample_capture",
+            VRESAMPLE_SHADER,
+            &blit_bind_group_layout,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let smooth_pipeline_capture = create_post_pipeline(
+            &device,
+            "smooth_resample_capture",
+            SMOOTH_RESAMPLE_SHADER,
+            &blit_bind_group_layout,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
         );
 
         Self {
@@ -205,13 +294,19 @@ impl Gpu {
             surface,
             surface_config,
             sampler,
-            mirror_sampler,
+            mirror_sampler_nearest,
+            mirror_sampler_linear,
             post_bind_group_layout,
             blit_bind_group_layout,
             encode_pipeline,
             decode_pipeline,
             blit_pipeline,
+            vresample_pipeline,
+            smooth_pipeline,
+            vresample_pipeline_capture,
+            smooth_pipeline_capture,
             image: None,
+            line_texture: None,
             start_time: Instant::now(),
         }
     }
@@ -270,7 +365,9 @@ impl Gpu {
         );
         let source_view = source_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let composite_width = uniforms::composite_width_padded(width);
+        let active_samples = uniforms::active_samples_for(width);
+        let encode_mode = uniforms::encode_mode(width);
+        let composite_width = uniforms::composite_width_padded(active_samples);
         let composite_texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("composite_texture"),
             size: wgpu::Extent3d {
@@ -287,7 +384,7 @@ impl Gpu {
         });
         let composite_view = composite_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let decoded_width = width * 2;
+        let decoded_width = active_samples / 2;
         let decoded_texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("decoded_texture"),
             size: wgpu::Extent3d {
@@ -304,7 +401,7 @@ impl Gpu {
         });
         let decoded_view = decoded_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let encode_uniforms = build_encode_uniforms(width, height, 0.0);
+        let encode_uniforms = build_encode_uniforms(active_samples, height, 0.0);
         let encode_uniform_buffer =
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -313,12 +410,25 @@ impl Gpu {
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 });
 
-        let decode_uniforms = build_decode_uniforms(width, height);
+        let decode_uniforms = build_decode_uniforms(active_samples, height);
         let decode_uniform_buffer =
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("decode_uniform_buffer"),
                     contents: bytes_of(&decode_uniforms),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+
+        // Placeholder - render() recomputes and overwrites this every frame
+        // with the actual (line_width, block_height) for the current window
+        // size before it's used.
+        let resample_uniforms =
+            build_resample_uniforms(decoded_width, height, decoded_width as f32, height as f32);
+        let resample_uniform_buffer =
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("resample_uniform_buffer"),
+                    contents: bytes_of(&resample_uniforms),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 });
 
@@ -332,7 +442,10 @@ impl Gpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.mirror_sampler),
+                    resource: wgpu::BindingResource::Sampler(match encode_mode {
+                        uniforms::EncodeMode::Native => &self.mirror_sampler_nearest,
+                        uniforms::EncodeMode::FixedGrid => &self.mirror_sampler_linear,
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -351,7 +464,9 @@ impl Gpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.mirror_sampler),
+                    // The FIR filter's taps must read exact, unfiltered
+                    // composite samples - Nearest, not Linear.
+                    resource: wgpu::BindingResource::Sampler(&self.mirror_sampler_nearest),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -372,13 +487,21 @@ impl Gpu {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: resample_uniform_buffer.as_entire_binding(),
+                },
             ],
         });
 
         self.image = Some(ImageResources {
             width,
             height,
+            active_samples,
+            source_path: path.clone(),
             encode_uniform_buffer,
+            resample_uniform_buffer,
+            decoded_width,
             encode_bind_group,
             decode_bind_group,
             blit_bind_group,
@@ -387,58 +510,155 @@ impl Gpu {
         });
     }
 
-    fn render(&mut self) {
-        let Some(image) = &self.image else {
-            let Ok(surface_texture) = self.surface.get_current_texture() else {
+    /// (Re)creates the intermediate "hard scanline" texture (see
+    /// LineTexture) if its dimensions don't already match. Must be called
+    /// with no outstanding borrow of `self.image`/`self.line_texture`.
+    fn ensure_line_texture(&mut self, width: u32, block_height: u32) {
+        if let Some(existing) = &self.line_texture {
+            if existing.width == width && existing.block_height == block_height {
                 return;
-            };
-            let view = surface_texture
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("clear_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
             }
-            self.queue.submit(Some(encoder.finish()));
-            surface_texture.present();
-            return;
+        }
+
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("line_texture"),
+            size: wgpu::Extent3d {
+                width,
+                height: block_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let uniforms = build_resample_uniforms(width, block_height, width as f32, block_height as f32);
+        let uniform_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("vresample_uniform_buffer"),
+                contents: bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vresample_bind_group"),
+            layout: &self.blit_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        self.line_texture = Some(LineTexture {
+            width,
+            block_height,
+            view,
+            bind_group,
+            uniform_buffer,
+        });
+    }
+
+    /// Runs the full encode -> decode -> resample pipeline for the currently
+    /// loaded image into `target_view`, at the given letterbox `viewport` and
+    /// explicit `frame_phase` (0.0 or 1.0 — the two NTSC field phases).
+    /// `target_is_capture` selects the Rgba8UnormSrgb-targeting pipeline
+    /// variants (for the offscreen PNG-capture texture) instead of the ones
+    /// built against the swapchain's own format.
+    /// Panics if no image is loaded; callers must check first.
+    fn draw_ntsc(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        viewport: (f32, f32, f32, f32),
+        frame_phase: f32,
+        target_is_capture: bool,
+    ) {
+        let image_height = self.image.as_ref().unwrap().height;
+
+        // Below 1 output pixel per source scanline there's no discrete line
+        // left to preserve - skip the hard-block/two-pass path and fall back
+        // to a single smooth resample (both axes downscaling normally).
+        let use_two_pass = viewport.3 / image_height as f32 >= 1.0;
+
+        if use_two_pass {
+            let line_width = (viewport.2.ceil() as u32).max(1);
+            let block_factor = ((viewport.3 / image_height as f32).ceil() as u32).max(1);
+            let block_height = image_height * block_factor;
+            self.ensure_line_texture(line_width, block_height);
+        }
+
+        let image = self.image.as_ref().unwrap();
+        let line_texture = if use_two_pass {
+            self.line_texture.as_ref()
+        } else {
+            None
         };
 
-        let elapsed_ms = self.start_time.elapsed().as_secs_f64() * 1000.0;
-        let encode_uniforms = build_encode_uniforms(image.width, image.height, elapsed_ms);
+        let encode_uniforms = build_encode_uniforms(image.active_samples, image.height, frame_phase);
         self.queue.write_buffer(
             &image.encode_uniform_buffer,
             0,
             bytes_of(&encode_uniforms),
         );
 
-        let surface_texture = match self.surface.get_current_texture() {
-            Ok(t) => t,
-            Err(_) => return,
-        };
-        let surface_view = surface_texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        if let Some(line_texture) = line_texture {
+            // Stage 1: decoded texture -> line_texture (horizontal Lanczos,
+            // vertical hard row selection).
+            let stage1_uniforms = build_resample_uniforms(
+                image.decoded_width,
+                image.height,
+                line_texture.width as f32,
+                line_texture.block_height as f32,
+            );
+            self.queue.write_buffer(
+                &image.resample_uniform_buffer,
+                0,
+                bytes_of(&stage1_uniforms),
+            );
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            // Stage 2: line_texture -> target viewport (vertical Lanczos
+            // downscale from block_height to the true target height).
+            let stage2_uniforms = build_resample_uniforms(
+                line_texture.width,
+                line_texture.block_height,
+                viewport.2,
+                viewport.3,
+            );
+            self.queue.write_buffer(
+                &line_texture.uniform_buffer,
+                0,
+                bytes_of(&stage2_uniforms),
+            );
+        } else {
+            // Single smooth pass: decoded texture -> target viewport
+            // directly (horizontal Lanczos + adaptive vertical Lanczos).
+            let smooth_uniforms = build_resample_uniforms(
+                image.decoded_width,
+                image.height,
+                viewport.2,
+                viewport.3,
+            );
+            self.queue.write_buffer(
+                &image.resample_uniform_buffer,
+                0,
+                bytes_of(&smooth_uniforms),
+            );
+        }
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -482,11 +702,58 @@ impl Gpu {
             pass.draw(0..3, 0..1);
         }
 
-        {
+        if let Some(line_texture) = line_texture {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("stage1_line_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &line_texture.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&self.blit_pipeline);
+                pass.set_bind_group(0, &image.blit_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("stage2_vresample_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(if target_is_capture {
+                    &self.vresample_pipeline_capture
+                } else {
+                    &self.vresample_pipeline
+                });
+                pass.set_bind_group(0, &line_texture.bind_group, &[]);
+                pass.set_viewport(viewport.0, viewport.1, viewport.2, viewport.3, 0.0, 1.0);
+                pass.draw(0..3, 0..1);
+            }
+        } else {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("blit_pass"),
+                label: Some("smooth_resample_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &surface_view,
+                    view: target_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -498,20 +765,207 @@ impl Gpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.blit_pipeline);
+            pass.set_pipeline(if target_is_capture {
+                &self.smooth_pipeline_capture
+            } else {
+                &self.smooth_pipeline
+            });
             pass.set_bind_group(0, &image.blit_bind_group, &[]);
-            let (x, y, w, h) = letterbox_viewport(
-                self.surface_config.width,
-                self.surface_config.height,
-                image.width,
-                image.height,
-            );
-            pass.set_viewport(x, y, w, h, 0.0, 1.0);
+            pass.set_viewport(viewport.0, viewport.1, viewport.2, viewport.3, 0.0, 1.0);
             pass.draw(0..3, 0..1);
         }
+    }
 
+    fn render(&mut self) {
+        let Some((image_width, image_height)) =
+            self.image.as_ref().map(|i| (i.width, i.height))
+        else {
+            let Ok(surface_texture) = self.surface.get_current_texture() else {
+                return;
+            };
+            let view = surface_texture
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+            }
+            self.queue.submit(Some(encoder.finish()));
+            surface_texture.present();
+            return;
+        };
+
+        let viewport = letterbox_viewport(
+            self.surface_config.width,
+            self.surface_config.height,
+            image_width,
+            image_height,
+        );
+
+        let surface_texture = match self.surface.get_current_texture() {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let surface_view = surface_texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let elapsed_ms = self.start_time.elapsed().as_secs_f64() * 1000.0;
+        let frame_phase = uniforms::frame_phase_at(elapsed_ms);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.draw_ntsc(&mut encoder, &surface_view, viewport, frame_phase, false);
         self.queue.submit(Some(encoder.finish()));
         surface_texture.present();
+    }
+
+    /// Renders the current image at both NTSC field phases (0.0 and 1.0), at
+    /// the current window's letterboxed resolution, and saves each as a PNG
+    /// next to the source image (`<name>_phase0.png` / `_phase1.png`).
+    fn capture_phase_pngs(&mut self) {
+        let Some((image_width, image_height, source_path)) = self
+            .image
+            .as_ref()
+            .map(|i| (i.width, i.height, i.source_path.clone()))
+        else {
+            return;
+        };
+
+        let viewport = letterbox_viewport(
+            self.surface_config.width,
+            self.surface_config.height,
+            image_width,
+            image_height,
+        );
+        let capture_width = self.surface_config.width;
+        let capture_height = self.surface_config.height;
+
+        for (phase, suffix) in [(0.0_f32, "phase0"), (1.0_f32, "phase1")] {
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("capture_texture"),
+                size: wgpu::Extent3d {
+                    width: capture_width,
+                    height: capture_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            self.draw_ntsc(&mut encoder, &view, viewport, phase, true);
+
+            // Texture-to-buffer copies require each row padded to a multiple
+            // of 256 bytes.
+            let unpadded_bytes_per_row = capture_width * 4;
+            let padded_bytes_per_row =
+                unpadded_bytes_per_row.div_ceil(256) * 256;
+            let buffer_size = (padded_bytes_per_row * capture_height) as u64;
+            let output_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("capture_readback_buffer"),
+                size: buffer_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &output_buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bytes_per_row),
+                        rows_per_image: Some(capture_height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: capture_width,
+                    height: capture_height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit(Some(encoder.finish()));
+
+            let slice = output_buffer.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            self.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                _ => {
+                    eprintln!("capture: failed to map readback buffer");
+                    continue;
+                }
+            }
+
+            let data = slice.get_mapped_range();
+            let mut pixels = vec![0u8; (capture_width * capture_height * 4) as usize];
+            for row in 0..capture_height {
+                let src_start = (row * padded_bytes_per_row) as usize;
+                let src_end = src_start + unpadded_bytes_per_row as usize;
+                let dst_start = (row * unpadded_bytes_per_row) as usize;
+                let dst_end = dst_start + unpadded_bytes_per_row as usize;
+                pixels[dst_start..dst_end].copy_from_slice(&data[src_start..src_end]);
+            }
+            drop(data);
+            output_buffer.unmap();
+
+            let Some(image_buf) =
+                image::RgbaImage::from_raw(capture_width, capture_height, pixels)
+            else {
+                eprintln!("capture: failed to build image buffer");
+                continue;
+            };
+
+            let mut out_path = source_path.clone();
+            let stem = out_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "capture".to_string());
+            out_path.set_file_name(format!("{stem}_{suffix}.png"));
+
+            match image_buf.save(&out_path) {
+                Ok(()) => println!("capture: saved {}", out_path.display()),
+                Err(err) => eprintln!("capture: failed to save {:?}: {err}", out_path),
+            }
+        }
     }
 }
 
@@ -598,7 +1052,7 @@ impl ApplicationHandler for App {
             return;
         }
         let window_attributes = Window::default_attributes()
-            .with_title("NTSC Viewer — drop an image")
+            .with_title("NTSC Viewer - drop an image")
             .with_inner_size(winit::dpi::LogicalSize::new(960.0, 540.0));
         let window = Arc::new(event_loop.create_window(window_attributes).unwrap());
         let gpu = Gpu::new(window.clone());
@@ -622,15 +1076,27 @@ impl ApplicationHandler for App {
                 gpu.resize(size.width, size.height);
             }
             WindowEvent::HoveredFile(_) => {
-                window.set_title("NTSC Viewer — drop to load");
+                window.set_title("NTSC Viewer - drop to load");
             }
             WindowEvent::HoveredFileCancelled => {
-                window.set_title("NTSC Viewer — drop an image");
+                window.set_title("NTSC Viewer - drop an image");
             }
             WindowEvent::DroppedFile(path) => {
                 gpu.load_image(&path);
                 window.set_title("NTSC Viewer");
                 window.request_redraw();
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::F10),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                gpu.capture_phase_pngs();
             }
             WindowEvent::RedrawRequested => {
                 gpu.render();

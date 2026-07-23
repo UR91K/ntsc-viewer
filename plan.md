@@ -11,7 +11,7 @@ without any of the 3D/game code, in a tiny standalone desktop app: open a window
 an image file onto it, and see it rendered through the same NTSC shader chain at vsync.
 
 This plan is written to be handed to a fresh agent working in a **different,
-brand-new workspace/repo** — it does not touch `cpu-game` and needs no access to
+brand-new workspace/repo** - it does not touch `cpu-game` and needs no access to
 this repo beyond copying three files out of it. Everything the agent needs (exact
 struct layouts, shader bindings, wgpu setup code) is inlined below so it doesn't have
 to re-derive anything from `cpu-game`'s source.
@@ -19,14 +19,14 @@ to re-derive anything from `cpu-game`'s source.
 **How small will it be:** roughly **1 crate, 1 binary, ~300–400 lines of Rust in a
 single `main.rs`** (or split into 2-3 small files), plus the 3 `.wgsl` files copied
 verbatim (~200 lines total, unmodified). Dependencies are all things already vendored
-in the source repo's lockfile (winit, wgpu, pollster, image, bytemuck) — no new/exotic
+in the source repo's lockfile (winit, wgpu, pollster, image, bytemuck) - no new/exotic
 crates needed. A release build binary will be dominated by wgpu's backend size (a few
 MB), same as any other wgpu app.
 
 ## What to copy from `cpu-game` verbatim
 
 Copy these 3 files byte-for-byte into the new project's `src/shaders/` (or embed
-inline) — **do not modify them**, they're self-contained fullscreen-triangle shaders
+inline) - **do not modify them**, they're self-contained fullscreen-triangle shaders
 with no game-specific dependencies:
 
 - `src/renderer/gpu_renderer_ntsc_encode.wgsl`
@@ -36,7 +36,7 @@ with no game-specific dependencies:
 Each shader takes bindings `@group(0) @binding(0) texture_2d<f32>`, `@binding(1)
 sampler`, and (encode/decode only) `@binding(2) uniform buffer`, with `vs_main`
 generating a fullscreen triangle from `@builtin(vertex_index)` (no vertex buffer
-needed — draw with `pass.draw(0..3, 0..1)`), and `fs_main` writing `@location(0)
+needed - draw with `pass.draw(0..3, 0..1)`), and `fs_main` writing `@location(0)
 vec4<f32>`.
 
 ## Cargo.toml
@@ -55,11 +55,11 @@ image = "0.25"
 bytemuck = { version = "1.24", features = ["derive"] }
 ```
 
-(No `glam` needed — this app has no matrices/vectors beyond plain `[f32; N]` arrays.)
+(No `glam` needed - this app has no matrices/vectors beyond plain `[f32; N]` arrays.)
 
 ## Uniform structs (copy into `src/uniforms.rs`)
 
-These mirror `src/renderer/uniforms.rs` exactly — field order/types/padding must match
+These mirror `src/renderer/uniforms.rs` exactly - field order/types/padding must match
 the WGSL `EncodeUniforms`/`DecodeUniforms` structs bit-for-bit:
 
 ```rust
@@ -117,7 +117,7 @@ pub fn build_decode_uniforms(composite_w: u32, composite_h: u32) -> NtscDecodeUn
 ```
 
 `frame_phase` must be recomputed and rewritten to the encode uniform buffer **every
-frame** (via `queue.write_buffer`) using a wall-clock elapsed timer — this is what
+frame** (via `queue.write_buffer`) using a wall-clock elapsed timer - this is what
 drives the NTSC dot-crawl/interlace flicker animation. Everything else in the uniforms
 is static per image size.
 
@@ -159,16 +159,16 @@ let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDes
 
 Surface config: pick first sRGB format from `surface.get_capabilities(&adapter).formats`
 (fallback to `formats[0]`), `usage: RENDER_ATTACHMENT`, **`present_mode:
-wgpu::PresentMode::AutoVsync`** (this is what satisfies "vsync framerate" — no manual
+wgpu::PresentMode::AutoVsync`** (this is what satisfies "vsync framerate" - no manual
 frame pacing needed), size = actual window inner size (unlike `cpu-game`, which pins
-this to a fixed 640×480 scene resolution — here just track window size and
+this to a fixed 640×480 scene resolution - here just track window size and
 `surface.configure` on `WindowEvent::Resized`).
 
 ## Pipelines / bind group layouts
 
 One shared `post_bind_group_layout` (binding 0 = filterable texture, fragment;
 binding 1 = filtering sampler, fragment; binding 2 = uniform buffer,
-vertex_fragment) is reused for **both** the encode and decode pipelines — this
+vertex_fragment) is reused for **both** the encode and decode pipelines - this
 exactly matches `scene_renderer.rs`'s `post_bind_group_layout`
 (`scene_renderer.rs:414-445`). A separate, simpler `blit_bind_group_layout`
 (just binding 0 texture + binding 1 sampler, no uniform) is used for the final blit
@@ -183,7 +183,7 @@ built from `vertex_index` in the shader, no vertex buffer object needed).
 ## Drag-and-drop handling
 
 Add a `WindowEvent::DroppedFile(path)` arm in the winit event loop (this doesn't exist
-anywhere in `cpu-game` today — the app has no drag-and-drop code, so there's nothing to
+anywhere in `cpu-game` today - the app has no drag-and-drop code, so there's nothing to
 diff against, just add it fresh). On drop:
 
 1. `image::open(path)?.to_rgba8()` → get `(width, height)` and raw bytes.
@@ -195,7 +195,7 @@ diff against, just add it fresh). On drop:
    (`bytes_per_row: Some(4 * width)`, `rows_per_image: Some(height)`), same pattern as
    `scene_renderer.rs:132-150`.
 4. Store "have an image" state; until a file is dropped, `RedrawRequested` can just
-   clear the surface to black (or show a "drop an image" placeholder — optional, skip
+   clear the surface to black (or show a "drop an image" placeholder - optional, skip
    if not wanted).
 
 Optionally also handle `WindowEvent::HoveredFile`/`HoveredFileCancelled` to give visual
@@ -220,15 +220,15 @@ If no image has been dropped yet, skip passes 1-3 and just clear the surface (or
 
 ## Verification
 
-1. `cargo run` — a window opens.
-2. Drag a `.png`/`.jpg` onto the window — it should render, wrapped in NTSC composite
+1. `cargo run` - a window opens.
+2. Drag a `.png`/`.jpg` onto the window - it should render, wrapped in NTSC composite
    artifacts (dot crawl, chroma smearing) that visibly animate/shimmer even on a static
    image (from the `frame_phase` time-based flicker).
-3. Resize the window — image should stay correctly scaled/aspect-correct (add basic
-   letterboxing via viewport if desired — the original does this in
+3. Resize the window - image should stay correctly scaled/aspect-correct (add basic
+   letterboxing via viewport if desired - the original does this in
    `scene_renderer.rs` around the blit pass, but for a first pass simply stretching to
    fill the window is acceptable).
-4. Drop a second, differently-sized image — intermediate textures/bind groups should
+4. Drop a second, differently-sized image - intermediate textures/bind groups should
    be rebuilt without crashing.
 5. Confirm frame pacing is capped to display refresh rate (no `MAX_FRAMES` runaway CPU
-   spin) — this comes for free from `PresentMode::AutoVsync`.
+   spin) - this comes for free from `PresentMode::AutoVsync`.

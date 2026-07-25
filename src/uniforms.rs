@@ -2,14 +2,31 @@ use bytemuck::{Pod, Zeroable};
 
 pub const NTSC_PHASE_FLIP_HZ: f32 = 30000 as f32 / 1001 as f32;
 // pub const NTSC_PHASE_FLIP_HZ: f32 = 101 as f32;
-pub const CHROMA_MOD_FREQ: f32 = 4.0 * std::f32::consts::PI / 15.0;
+
+/// Subcarrier advance per composite sample, for 3-phase NTSC (pi/3 rad/sample
+/// = 6 samples per subcarrier cycle). ntsc-adaptive's "Auto" phase mode
+/// (`ntsc_phase = 1.0`) selects 3-phase for any source narrower than 300px,
+/// i.e. essentially every retro-console resolution, so that's what we bake in.
+/// The 2-phase value was 4pi/15 (7.5 samples/cycle).
+pub const CHROMA_MOD_FREQ: f32 = std::f32::consts::PI / 3.0;
+
+/// Anti-ringing strength (ntsc-adaptive `ntsc_ring`, default 0.5). Blends the
+/// filtered luma toward a version clamped to the range of nearby *source*
+/// luma, killing the overshoot the sharp FIR would otherwise produce at high
+/// contrast edges. 0.0 disables.
+pub const ANTI_RINGING: f32 = 0.5;
+
+/// Chroma lowpass width scale (ntsc-adaptive `ntsc_cscale1`, default 1.0).
+/// Divides the chroma tap spacing, so >1.0 narrows the chroma filter (less
+/// color bleed) and <1.0 widens it (more bleed).
+pub const CHROMA_SCALE_3PHASE: f32 = 1.0;
 
 // Cross-talk knobs: how much luma bleeds into chroma (ARTIFACTING) and how
 // much chroma bleeds into luma (FRINGING) during composite encode. 0.0 turns
 // the corresponding bleed off (closer to S-Video); 1.0 is full composite
 // cross-talk.
-pub const ARTIFACTING: f32 = 0.5;
-pub const FRINGING: f32 = 0.5;
+pub const ARTIFACTING: f32 = 1.0;
+pub const FRINGING: f32 = 1.0;
 
 const BRIGHTNESS: f32 = 1.0;
 const SATURATION: f32 = 1.0;
@@ -28,7 +45,8 @@ const COMPOSITE_MIX_ROW2: [f32; 4] = [ARTIFACTING, 0.0, 2.0 * SATURATION, 0.0];
 /// (picture, non-blanking) sample count below.
 pub const COMPOSITE_ACTIVE_SAMPLES: u32 = 1432;
 
-/// The decode pass's FIR filter reaches TAPS samples either side. Padding the
+/// The decode pass's FIR filter reaches 24 samples either side (3-phase tap
+/// count), and its anti-ringing clamp reaches 8. Padding the
 /// encode/composite grid by this many samples of real (mirrored) source
 /// content past each edge means the filter never has to read a flat
 /// clamped/discontinuous edge for any sample that ends up visible after crop.
@@ -98,6 +116,8 @@ pub struct NtscDecodeUniforms {
     // active (unpadded) width.
     crop: [f32; 2],
     gamma_exp: f32,
+    anti_ringing: f32,
+    chroma_scale: f32,
     _pad0: f32,
 }
 
@@ -114,11 +134,17 @@ pub fn composite_width_padded(active_samples: u32) -> u32 {
     active_samples + 2 * MARGIN_SAMPLES
 }
 
-/// The two-phase alternation is driven purely by which of the two phase
-/// positions (0 or 1) a given moment in time falls on — this computes that
-/// from an elapsed-time value. Pass an explicit 0.0/1.0 directly to
-/// build_encode_uniforms instead of this when you want a specific phase
-/// regardless of time (e.g. capturing both phases as stills).
+/// Which of the two field phase positions (0 or 1) a given moment in time
+/// falls on.
+///
+/// NOTE: with 3-phase field merging enabled in the encode pass (see
+/// [`CHROMA_MOD_FREQ`]), the shader evaluates *both* phases every fragment and
+/// averages them, so the encoded output is currently identical regardless of
+/// what this returns — the value is plumbed through but has no visible effect.
+/// That is the whole point of merging: it's what stops the artifacting from
+/// crawling frame to frame. This stays wired up so that disabling the merge
+/// (to get the oscillating look back) is a one-line shader change rather than
+/// a re-plumbing job.
 pub fn frame_phase_at(elapsed_ms: f64) -> f32 {
     let elapsed_seconds = (elapsed_ms * 0.001) as f32;
     (elapsed_seconds * NTSC_PHASE_FLIP_HZ).floor().rem_euclid(2.0)
@@ -150,6 +176,8 @@ pub fn build_decode_uniforms(active_samples: u32, h: u32) -> NtscDecodeUniforms 
             MARGIN_SAMPLES as f32 / padded as f32,
         ],
         gamma_exp: 1.1,
+        anti_ringing: ANTI_RINGING,
+        chroma_scale: CHROMA_SCALE_3PHASE,
         _pad0: 0.0,
     }
 }

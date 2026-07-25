@@ -61,6 +61,23 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VertOut {
     return out;
 }
 
+// One full composite cycle: modulate chroma onto the subcarrier, apply the
+// cross-talk matrix (this is where artifacting/fringing happens), then
+// demodulate back. Factored out because the MERGE step below runs it twice
+// per fragment at opposite field phases.
+fn modulate_demodulate(yiq: vec3<f32>, mod_phase: f32) -> vec3<f32> {
+    let i_mod = cos(mod_phase);
+    let q_mod = sin(mod_phase);
+
+    let modulated = vec3<f32>(yiq.x, yiq.y * i_mod, yiq.z * q_mod);
+
+    let y2 = dot(modulated, uniforms.mix_row0.xyz);
+    let i2 = dot(modulated, uniforms.mix_row1.xyz);
+    let q2 = dot(modulated, uniforms.mix_row2.xyz);
+
+    return vec3<f32>(y2, i2 * i_mod, q2 * q_mod);
+}
+
 @fragment
 fn fs_main(input: VertOut) -> @location(0) vec4<f32> {
     let source_uv = vec2<f32>(
@@ -68,19 +85,34 @@ fn fs_main(input: VertOut) -> @location(0) vec4<f32> {
         input.uv.y,
     );
     let col = linear_to_srgb(textureSample(t_source, s_source, source_uv).rgb);
-    var yiq = rgb2yiq(col);
+    let yiq = rgb2yiq(col);
+
     let pix_no = input.uv * uniforms.output_size;
-    let chroma_phase = 3.14159265 * (f32(u32(pix_no.y) & 1u) + uniforms.frame_phase);
-    let mod_phase = chroma_phase + pix_no.x * uniforms.chroma_mod_freq;
-    let i_mod = cos(mod_phase);
-    let q_mod = sin(mod_phase);
 
-    yiq.y = yiq.y * i_mod;
-    yiq.z = yiq.z * q_mod;
+    // 3-phase: the subcarrier start phase steps through a 3-scanline cycle
+    // (2pi/3 per line) rather than the 2-phase 1-line flip.
+    let line_phase = f32(u32(pix_no.y) % 3u);
+    let line_base = 2.0943951 * line_phase; // 2pi/3 per scanline
+    let carrier = pix_no.x * uniforms.chroma_mod_freq;
 
-    let y2 = dot(yiq, uniforms.mix_row0.xyz);
-    let i2 = dot(yiq, uniforms.mix_row1.xyz);
-    let q2 = dot(yiq, uniforms.mix_row2.xyz);
+    // MERGE (ntsc-adaptive `ntsc_fields` = Auto, which enables field merging
+    // whenever 3-phase is active): encode the same pixel at both field
+    // phases and average. Averaging the two opposite-phase results is what
+    // cancels the frame-to-frame chroma crawl - since frame_phase is 0 or 1
+    // and we always evaluate both, the output no longer depends on which
+    // frame we're on at all, so the artifacting pattern sits still instead
+    // of oscillating.
+    let phase_a = 2.0943951 * uniforms.frame_phase;
+    let phase_b = 2.0943951 * (1.0 - uniforms.frame_phase);
 
-    return vec4<f32>(y2, i2 * i_mod, q2 * q_mod, 1.0);
+    let signal_a = modulate_demodulate(yiq, line_base + phase_a + carrier);
+    let signal_b = modulate_demodulate(yiq, line_base + phase_b + carrier);
+
+    let signal = 0.5 * (signal_a + signal_b);
+
+    // Alpha carries the clean pre-cross-talk luma. The decode pass's
+    // anti-ringing clamp bounds its filtered luma against *this*, not against
+    // the composite signal, so the clamp range reflects the real source
+    // contrast rather than the already-ringing filtered output.
+    return vec4<f32>(signal, yiq.x);
 }

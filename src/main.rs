@@ -35,6 +35,8 @@ struct ImageResources {
     blit_bind_group: wgpu::BindGroup,
     composite_view: wgpu::TextureView,
     decoded_view: wgpu::TextureView,
+    // Kept solely so the F9 debug dump can copy it back to the CPU.
+    decoded_texture: wgpu::Texture,
 }
 
 /// The intermediate "hard scanline" texture stage 1 renders into and stage 2
@@ -45,6 +47,8 @@ struct LineTexture {
     width: u32,
     block_height: u32,
     view: wgpu::TextureView,
+    // Kept solely so the F9 debug dump can copy it back to the CPU.
+    texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
 }
@@ -396,7 +400,9 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let decoded_view = decoded_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -507,6 +513,7 @@ impl Gpu {
             blit_bind_group,
             composite_view,
             decoded_view,
+            decoded_texture,
         });
     }
 
@@ -531,7 +538,9 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -568,6 +577,7 @@ impl Gpu {
             width,
             block_height,
             view,
+            texture,
             bind_group,
             uniform_buffer,
         });
@@ -838,6 +848,144 @@ impl Gpu {
     }
 
     /// Renders the current image at both NTSC field phases (0.0 and 1.0), at
+    /// Copies an Rgba8UnormSrgb texture back to the CPU and saves it as a PNG.
+    /// Used by the F9 intermediate-stage debug dump.
+    fn dump_texture_png(&self, texture: &wgpu::Texture, w: u32, h: u32, out_path: &PathBuf) {
+        let unpadded_bytes_per_row = w * 4;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(256) * 256;
+        let output_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("debug_dump_buffer"),
+            size: (padded_bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &output_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = output_buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        if !matches!(rx.recv(), Ok(Ok(()))) {
+            eprintln!("dump: failed to map readback buffer for {}", out_path.display());
+            return;
+        }
+
+        let data = slice.get_mapped_range();
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for row in 0..h {
+            let src = (row * padded_bytes_per_row) as usize;
+            let dst = (row * unpadded_bytes_per_row) as usize;
+            pixels[dst..dst + unpadded_bytes_per_row as usize]
+                .copy_from_slice(&data[src..src + unpadded_bytes_per_row as usize]);
+        }
+        drop(data);
+        output_buffer.unmap();
+
+        match image::RgbaImage::from_raw(w, h, pixels).map(|b| b.save(out_path)) {
+            Some(Ok(())) => println!("dump: saved {} ({}x{})", out_path.display(), w, h),
+            _ => eprintln!("dump: failed to save {}", out_path.display()),
+        }
+    }
+
+    /// F9: renders one frame through the normal pipeline at the current window
+    /// size, then dumps the two horizontal-resample intermediates so the stage
+    /// that introduces a given artifact can be identified directly rather than
+    /// inferred: `_decoded.png` (post-NTSC-decode, before any resampling) and
+    /// `_line.png` (after stage-1 horizontal Lanczos, before vertical resample).
+    fn dump_debug_stages(&mut self) {
+        let Some((iw, ih, source_path)) = self
+            .image
+            .as_ref()
+            .map(|i| (i.width, i.height, i.source_path.clone()))
+        else {
+            return;
+        };
+
+        // Run a normal frame so both intermediates hold current contents,
+        // sized for the live window exactly as the on-screen path would.
+        let viewport = letterbox_viewport(
+            self.surface_config.width,
+            self.surface_config.height,
+            iw,
+            ih,
+        );
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("debug_dump_target"),
+            size: wgpu::Extent3d {
+                width: self.surface_config.width,
+                height: self.surface_config.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.draw_ntsc(&mut encoder, &view, viewport, 0.0, true);
+        self.queue.submit(Some(encoder.finish()));
+
+        let stem = source_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "dump".to_string());
+
+        println!(
+            "dump: viewport = ({}, {}, {}, {})  image = {}x{}",
+            viewport.0, viewport.1, viewport.2, viewport.3, iw, ih
+        );
+
+        if let Some(image) = self.image.as_ref() {
+            let (w, h, tex) = (image.decoded_width, image.height, image.decoded_texture.clone());
+            let mut p = source_path.clone();
+            p.set_file_name(format!("{stem}_decoded.png"));
+            self.dump_texture_png(&tex, w, h, &p);
+        }
+        if let Some(line) = self.line_texture.as_ref() {
+            let (w, h, tex) = (line.width, line.block_height, line.texture.clone());
+            let mut p = source_path.clone();
+            p.set_file_name(format!("{stem}_line.png"));
+            self.dump_texture_png(&tex, w, h, &p);
+        }
+    }
+
     /// the current window's letterboxed resolution, and saves each as a PNG
     /// next to the source image (`<name>_phase0.png` / `_phase1.png`).
     fn capture_phase_pngs(&mut self) {
@@ -1097,6 +1245,18 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 gpu.capture_phase_pngs();
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::F9),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                gpu.dump_debug_stages();
             }
             WindowEvent::RedrawRequested => {
                 gpu.render();

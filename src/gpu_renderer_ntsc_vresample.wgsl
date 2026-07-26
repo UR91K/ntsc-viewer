@@ -11,10 +11,18 @@ struct VResampleUniforms {
     // .y is block_height, the height of the stage-1 intermediate texture.
     block_size: vec2<f32>,
     target_size: vec2<f32>,
+    // Framebuffer x index of the first pixel the viewport covers.
+    origin_x: f32,
+    // Three scalars rather than a vec3: vec3 would force 16-byte alignment
+    // and push the struct to 48 bytes, mismatching the 32-byte Rust side.
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var t_scene: texture_2d<f32>;
-@group(0) @binding(1) var s_scene: sampler;
+// binding 1 is a sampler in the shared layout; this pass deliberately does
+// not use one (see the column note in fs_main) and reads via textureLoad.
 @group(0) @binding(2) var<uniform> uniforms: VResampleUniforms;
 
 struct VertOut {
@@ -69,17 +77,44 @@ fn fs_main(input: VertOut) -> @location(0) vec4<f32> {
     // properly band-limiting instead of just sparsely resampling).
     let ratio = max(block_h / target_h, 1.0);
 
+    // Horizontally this pass is a pure 1:1 passthrough - widths already
+    // match, only the vertical axis is resampled. Take the column straight
+    // from the fragment's integer pixel index rather than routing uv.x
+    // through a sampler.
+    //
+    // This matters: the viewport is letterboxed to the image aspect and is
+    // routinely *fractional* (e.g. 1422.9 wide) while the source texture has
+    // an integer width (1423). Mapping through a float uv therefore isn't
+    // identity but a slight rescale, and with a point sampler that rescale
+    // can land two adjacent output pixels on the same source column - which
+    // showed up as a single duplicated, unblurred column near the middle of
+    // the frame, appearing and vanishing with the exact window/source width.
+    // Indexing by pixel makes the passthrough exact by construction.
+    let col = clamp(
+        i32(input.pos.x) - i32(uniforms.origin_x),
+        0,
+        i32(uniforms.block_size.x) - 1,
+    );
+
     let center = input.uv.y * block_h - 0.5;
+    let base = floor(center);
     let radius = min(i32(ceil(LANCZOS_A * ratio)), MAX_RADIUS);
 
     var sum = vec3<f32>(0.0);
     var weight_total = 0.0;
-    for (var t = -radius; t <= radius; t = t + 1) {
-        let tap = center + f32(t);
-        let w = lanczos_weight((tap - center) / ratio);
-        let row = clamp(i32(floor(tap)), 0, i32(block_h) - 1);
-        let uv = vec2<f32>(input.uv.x, (f32(row) + 0.5) / block_h);
-        sum += textureSample(t_scene, s_scene, uv).rgb * w;
+    // Taps run one past `radius` on the high side because `base` is floored
+    // from `center`, so the kernel's support sits asymmetrically around it.
+    for (var t = -radius; t <= radius + 1; t = t + 1) {
+        let row_f = base + f32(t);
+        // Weight by the tap's distance from the true (fractional) sample
+        // position. Measuring from `center` to the *row* is what keeps the
+        // kernel phase-aligned; using the loop index alone would make the
+        // weights independent of where `center` falls inside its texel and
+        // effectively snap the filter to whole rows - which rendered
+        // scanline blocks at uneven heights depending on their alignment.
+        let w = lanczos_weight((row_f - center) / ratio);
+        let row = clamp(i32(row_f), 0, i32(block_h) - 1);
+        sum += textureLoad(t_scene, vec2<i32>(col, row), 0).rgb * w;
         weight_total += w;
     }
 

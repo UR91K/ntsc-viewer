@@ -126,6 +126,13 @@ pub struct NtscDecodeUniforms {
 pub struct NtscResampleUniforms {
     decoded_size: [f32; 2],
     target_size: [f32; 2],
+    /// Framebuffer x index of the first pixel covered by the render viewport.
+    /// The vertical-resample pass uses this to turn its fragment's integer
+    /// pixel coordinate into an exact source column - see the note in
+    /// gpu_renderer_ntsc_vresample.wgsl. Unused by the other resample passes,
+    /// which genuinely resample horizontally rather than passing through.
+    origin_x: f32,
+    _pad: [f32; 3],
 }
 
 /// Composite texture width (includes the margin padding) for a given active
@@ -187,9 +194,13 @@ pub fn build_resample_uniforms(
     decoded_h: u32,
     target_w: f32,
     target_h: f32,
+    viewport_x: f32,
 ) -> NtscResampleUniforms {
     NtscResampleUniforms {
         decoded_size: [decoded_w as f32, decoded_h as f32],
         target_size: [target_w, target_h],
+        // First pixel whose center falls inside the viewport.
+        origin_x: (viewport_x - 0.5).ceil().max(0.0),
+        _pad: [0.0; 3],
     }
 }

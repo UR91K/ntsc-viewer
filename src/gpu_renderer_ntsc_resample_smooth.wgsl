@@ -83,14 +83,18 @@ fn fs_main(input: VertOut) -> @location(0) vec4<f32> {
 
     let ratio = max(decoded_h / target_h, 1.0);
     let center = input.uv.y * decoded_h - 0.5;
+    let base = floor(center);
     let radius = min(i32(ceil(LANCZOS_A * ratio)), MAX_RADIUS);
 
     var sum = vec3<f32>(0.0);
     var weight_total = 0.0;
-    for (var t = -radius; t <= radius; t = t + 1) {
-        let tap = center + f32(t);
-        let w = lanczos_weight((tap - center) / ratio);
-        let row = clamp(i32(floor(tap)), 0, i32(decoded_h) - 1);
+    for (var t = -radius; t <= radius + 1; t = t + 1) {
+        let row_f = base + f32(t);
+        // Distance from the true fractional sample position to this row -
+        // keeps the kernel phase-aligned. Using the loop index alone would
+        // make the weights ignore where `center` sits inside its texel.
+        let w = lanczos_weight((row_f - center) / ratio);
+        let row = clamp(i32(row_f), 0, i32(decoded_h) - 1);
         let row_v = (f32(row) + 0.5) / decoded_h;
         sum += resample_row(row, src_x, decoded_w, row_v) * w;
         weight_total += w;

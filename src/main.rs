@@ -429,7 +429,7 @@ impl Gpu {
         // with the actual (line_width, block_height) for the current window
         // size before it's used.
         let resample_uniforms =
-            build_resample_uniforms(decoded_width, height, decoded_width as f32, height as f32);
+            build_resample_uniforms(decoded_width, height, decoded_width as f32, height as f32, 0.0);
         let resample_uniform_buffer =
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -545,7 +545,8 @@ impl Gpu {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let uniforms = build_resample_uniforms(width, block_height, width as f32, block_height as f32);
+        let uniforms =
+            build_resample_uniforms(width, block_height, width as f32, block_height as f32, 0.0);
         let uniform_buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -634,6 +635,8 @@ impl Gpu {
                 image.height,
                 line_texture.width as f32,
                 line_texture.block_height as f32,
+                // Renders the whole line texture, no viewport offset.
+                0.0,
             );
             self.queue.write_buffer(
                 &image.resample_uniform_buffer,
@@ -648,6 +651,7 @@ impl Gpu {
                 line_texture.block_height,
                 viewport.2,
                 viewport.3,
+                viewport.0,
             );
             self.queue.write_buffer(
                 &line_texture.uniform_buffer,
@@ -662,6 +666,7 @@ impl Gpu {
                 image.height,
                 viewport.2,
                 viewport.3,
+                viewport.0,
             );
             self.queue.write_buffer(
                 &image.resample_uniform_buffer,

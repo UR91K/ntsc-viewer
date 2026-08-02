@@ -75,6 +75,9 @@ struct Gpu {
     image: Option<ImageResources>,
     line_texture: Option<LineTexture>,
     start_time: Instant,
+    /// Whether the chroma artifacting sits still or crawls frame to frame.
+    /// Toggled at runtime with F8.
+    phase_mode: uniforms::PhaseMode,
 }
 
 impl Gpu {
@@ -312,6 +315,7 @@ impl Gpu {
             image: None,
             line_texture: None,
             start_time: Instant::now(),
+            phase_mode: uniforms::PhaseMode::Static,
         }
     }
 
@@ -407,7 +411,7 @@ impl Gpu {
         });
         let decoded_view = decoded_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let encode_uniforms = build_encode_uniforms(active_samples, height, 0.0);
+        let encode_uniforms = build_encode_uniforms(active_samples, height, 0.0, self.phase_mode);
         let encode_uniform_buffer =
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -620,7 +624,12 @@ impl Gpu {
             None
         };
 
-        let encode_uniforms = build_encode_uniforms(image.active_samples, image.height, frame_phase);
+        let encode_uniforms = build_encode_uniforms(
+            image.active_samples,
+            image.height,
+            frame_phase,
+            self.phase_mode,
+        );
         self.queue.write_buffer(
             &image.encode_uniform_buffer,
             0,
@@ -1250,6 +1259,23 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 gpu.capture_phase_pngs();
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::F8),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                gpu.phase_mode = gpu.phase_mode.toggled();
+                window.set_title(match gpu.phase_mode {
+                    uniforms::PhaseMode::Static => "NTSC Viewer - phase: static",
+                    uniforms::PhaseMode::Oscillating => "NTSC Viewer - phase: oscillating",
+                });
+                window.request_redraw();
             }
             WindowEvent::KeyboardInput {
                 event:

@@ -4,6 +4,12 @@ struct EncodeUniforms {
     frame_phase: f32,
     chroma_mod_freq: f32,
     source_uv: vec2<f32>,
+    merge_fields: f32,
+    // Three scalars, not a vec3: a vec3<f32> would align mix_row0 to a
+    // different offset than the Rust-side [f32; 3] padding does.
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
     mix_row0: vec4<f32>,
     mix_row1: vec4<f32>,
     mix_row2: vec4<f32>,
@@ -95,20 +101,23 @@ fn fs_main(input: VertOut) -> @location(0) vec4<f32> {
     let line_base = 2.0943951 * line_phase; // 2pi/3 per scanline
     let carrier = pix_no.x * uniforms.chroma_mod_freq;
 
-    // MERGE (ntsc-adaptive `ntsc_fields` = Auto, which enables field merging
-    // whenever 3-phase is active): encode the same pixel at both field
-    // phases and average. Averaging the two opposite-phase results is what
-    // cancels the frame-to-frame chroma crawl - since frame_phase is 0 or 1
-    // and we always evaluate both, the output no longer depends on which
-    // frame we're on at all, so the artifacting pattern sits still instead
-    // of oscillating.
+    // Static mode = MERGE (ntsc-adaptive `ntsc_fields` = Auto, which enables
+    // field merging whenever 3-phase is active): encode the same pixel at
+    // both field phases and average. Averaging the two opposite-phase results
+    // is what cancels the frame-to-frame chroma crawl - since frame_phase is
+    // 0 or 1 and we always evaluate both, the output no longer depends on
+    // which frame we're on at all, so the artifacting pattern sits still.
+    //
+    // Oscillating mode (merge_fields = 0) keeps only the current field's
+    // phase, so the artifacting flips with frame_phase and the dot crawl
+    // animates the way it did before merging was added.
     let phase_a = 2.0943951 * uniforms.frame_phase;
     let phase_b = 2.0943951 * (1.0 - uniforms.frame_phase);
 
     let signal_a = modulate_demodulate(yiq, line_base + phase_a + carrier);
     let signal_b = modulate_demodulate(yiq, line_base + phase_b + carrier);
 
-    let signal = 0.5 * (signal_a + signal_b);
+    let signal = mix(signal_a, 0.5 * (signal_a + signal_b), uniforms.merge_fields);
 
     // Alpha carries the clean pre-cross-talk luma. The decode pass's
     // anti-ringing clamp bounds its filtered luma against *this*, not against

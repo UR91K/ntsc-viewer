@@ -102,6 +102,11 @@ pub struct NtscEncodeUniforms {
     // source image, so the padded margin columns sample real mirrored
     // source content instead of the fragment's own [0,1] range.
     source_uv: [f32; 2],
+    /// 1.0 = average both field phases every fragment (static artifacting),
+    /// 0.0 = encode at `frame_phase` only (artifacting oscillates frame to
+    /// frame). See [`PhaseMode`].
+    merge_fields: f32,
+    _pad0: [f32; 3],
     mix_row0: [f32; 4],
     mix_row1: [f32; 4],
     mix_row2: [f32; 4],
@@ -141,23 +146,48 @@ pub fn composite_width_padded(active_samples: u32) -> u32 {
     active_samples + 2 * MARGIN_SAMPLES
 }
 
+/// How the encode pass treats the two NTSC field phases.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PhaseMode {
+    /// ntsc-adaptive `ntsc_fields` = Auto/merge: encode each fragment at
+    /// *both* field phases and average. The result no longer depends on
+    /// `frame_phase` at all, so the artifacting pattern sits still.
+    Static,
+    /// The original single-phase behavior: encode only at the current
+    /// `frame_phase`, which flips at [`NTSC_PHASE_FLIP_HZ`], so the
+    /// artifacting/dot-crawl oscillates frame to frame.
+    Oscillating,
+}
+
+impl PhaseMode {
+    fn merge_fields(self) -> f32 {
+        match self {
+            PhaseMode::Static => 1.0,
+            PhaseMode::Oscillating => 0.0,
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            PhaseMode::Static => PhaseMode::Oscillating,
+            PhaseMode::Oscillating => PhaseMode::Static,
+        }
+    }
+}
+
 /// Which of the two field phase positions (0 or 1) a given moment in time
-/// falls on.
-///
-/// NOTE: with 3-phase field merging enabled in the encode pass (see
-/// [`CHROMA_MOD_FREQ`]), the shader evaluates *both* phases every fragment and
-/// averages them, so the encoded output is currently identical regardless of
-/// what this returns — the value is plumbed through but has no visible effect.
-/// That is the whole point of merging: it's what stops the artifacting from
-/// crawling frame to frame. This stays wired up so that disabling the merge
-/// (to get the oscillating look back) is a one-line shader change rather than
-/// a re-plumbing job.
+/// falls on. Only affects the output in [`PhaseMode::Oscillating`].
 pub fn frame_phase_at(elapsed_ms: f64) -> f32 {
     let elapsed_seconds = (elapsed_ms * 0.001) as f32;
     (elapsed_seconds * NTSC_PHASE_FLIP_HZ).floor().rem_euclid(2.0)
 }
 
-pub fn build_encode_uniforms(active_samples: u32, h: u32, frame_phase: f32) -> NtscEncodeUniforms {
+pub fn build_encode_uniforms(
+    active_samples: u32,
+    h: u32,
+    frame_phase: f32,
+    phase_mode: PhaseMode,
+) -> NtscEncodeUniforms {
     let padded = composite_width_padded(active_samples);
     NtscEncodeUniforms {
         source_size: [active_samples as f32, h as f32],
@@ -168,6 +198,8 @@ pub fn build_encode_uniforms(active_samples: u32, h: u32, frame_phase: f32) -> N
             padded as f32 / active_samples as f32,
             -(MARGIN_SAMPLES as f32) / active_samples as f32,
         ],
+        merge_fields: phase_mode.merge_fields(),
+        _pad0: [0.0; 3],
         mix_row0: COMPOSITE_MIX_ROW0,
         mix_row1: COMPOSITE_MIX_ROW1,
         mix_row2: COMPOSITE_MIX_ROW2,

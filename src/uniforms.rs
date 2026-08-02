@@ -7,8 +7,11 @@ pub const NTSC_PHASE_FLIP_HZ: f32 = 30000 as f32 / 1001 as f32;
 /// = 6 samples per subcarrier cycle). ntsc-adaptive's "Auto" phase mode
 /// (`ntsc_phase = 1.0`) selects 3-phase for any source narrower than 300px,
 /// i.e. essentially every retro-console resolution, so that's what we bake in.
-/// The 2-phase value was 4pi/15 (7.5 samples/cycle).
 pub const CHROMA_MOD_FREQ: f32 = std::f32::consts::PI / 3.0;
+
+/// 2-phase subcarrier advance: 4pi/15 rad/sample = 7.5 samples per cycle.
+/// Only used by [`PhaseMode::TwoPhase`].
+pub const CHROMA_MOD_FREQ_2PHASE: f32 = 4.0 * std::f32::consts::PI / 15.0;
 
 /// Anti-ringing strength (ntsc-adaptive `ntsc_ring`, default 0.5). Blends the
 /// filtered luma toward a version clamped to the range of nearby *source*
@@ -106,7 +109,10 @@ pub struct NtscEncodeUniforms {
     /// 0.0 = encode at `frame_phase` only (artifacting oscillates frame to
     /// frame). See [`PhaseMode`].
     merge_fields: f32,
-    _pad0: [f32; 3],
+    /// 1.0 selects the 2-phase line/frame cadence (pi per scanline, pi per
+    /// frame); 0.0 the 3-phase one (2pi/3 per scanline and per frame).
+    two_phase: f32,
+    _pad0: [f32; 2],
     mix_row0: [f32; 4],
     mix_row1: [f32; 4],
     mix_row2: [f32; 4],
@@ -123,7 +129,10 @@ pub struct NtscDecodeUniforms {
     gamma_exp: f32,
     anti_ringing: f32,
     chroma_scale: f32,
-    _pad0: f32,
+    /// Selects the 32-tap 2-phase reconstruction filter pair instead of the
+    /// 24-tap 3-phase one. Must track the encode pass's subcarrier: each
+    /// filter pair is designed for its own samples-per-cycle ratio.
+    two_phase: f32,
 }
 
 #[repr(C)]
@@ -146,31 +155,91 @@ pub fn composite_width_padded(active_samples: u32) -> u32 {
     active_samples + 2 * MARGIN_SAMPLES
 }
 
-/// How the encode pass treats the two NTSC field phases.
+// The WGSL side of each of these declares the same fields in the same order,
+// padded with scalars rather than vectors so the offsets agree. A silent
+// mismatch shows up as garbled uniforms at runtime, not a compile error, so
+// pin the sizes here.
+const _: () = assert!(std::mem::size_of::<NtscEncodeUniforms>() == 96);
+const _: () = assert!(std::mem::size_of::<NtscDecodeUniforms>() == 32);
+
+/// Which NTSC subcarrier cadence the pipeline runs, and how it treats the two
+/// field phases.
+///
+/// The first two are 3-phase (2pi/3 per scanline, 3-line cycle, 6 composite
+/// samples per subcarrier cycle) and differ only in field merging. [`TwoPhase`]
+/// is the pre-3-phase pipeline: a coarser subcarrier and a much wider chroma
+/// reconstruction filter, which is what made 1-pixel dither fuse into flat
+/// color. Those two are not independent knobs - each decode filter pair is
+/// designed for one samples-per-cycle ratio, so the subcarrier, the line/frame
+/// cadence, and the filter taps all switch together.
+///
+/// [`TwoPhase`]: PhaseMode::TwoPhase
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PhaseMode {
     /// ntsc-adaptive `ntsc_fields` = Auto/merge: encode each fragment at
     /// *both* field phases and average. The result no longer depends on
     /// `frame_phase` at all, so the artifacting pattern sits still.
     Static,
-    /// The original single-phase behavior: encode only at the current
-    /// `frame_phase`, which flips at [`NTSC_PHASE_FLIP_HZ`], so the
-    /// artifacting/dot-crawl oscillates frame to frame.
+    /// 3-phase without merging: encode only at the current `frame_phase`,
+    /// which flips at [`NTSC_PHASE_FLIP_HZ`]. The two frames sit 2pi/3 apart,
+    /// so the artifacting rotates in hue rather than inverting.
     Oscillating,
+    /// The original 2-phase pipeline: pi per scanline on a 2-line cycle, pi
+    /// per frame (so alternate frames are exact chroma inversions - a much
+    /// stronger crawl than [`Oscillating`]), the 7.5-samples/cycle
+    /// subcarrier, the 32-tap reconstruction filters, and no anti-ringing.
+    /// Never merges - merging is a 3-phase-only feature in the reference
+    /// shader.
+    ///
+    /// [`Oscillating`]: PhaseMode::Oscillating
+    TwoPhase,
 }
 
 impl PhaseMode {
     fn merge_fields(self) -> f32 {
         match self {
             PhaseMode::Static => 1.0,
-            PhaseMode::Oscillating => 0.0,
+            PhaseMode::Oscillating | PhaseMode::TwoPhase => 0.0,
         }
     }
 
-    pub fn toggled(self) -> Self {
+    fn two_phase_flag(self) -> f32 {
+        match self {
+            PhaseMode::TwoPhase => 1.0,
+            _ => 0.0,
+        }
+    }
+
+    fn chroma_mod_freq(self) -> f32 {
+        match self {
+            PhaseMode::TwoPhase => CHROMA_MOD_FREQ_2PHASE,
+            _ => CHROMA_MOD_FREQ,
+        }
+    }
+
+    /// The old pipeline had no anti-ringing clamp, and its wider filters
+    /// weren't designed against one - keep it off so 2-phase reproduces the
+    /// old output rather than a sharpened version of it.
+    fn anti_ringing(self) -> f32 {
+        match self {
+            PhaseMode::TwoPhase => 0.0,
+            _ => ANTI_RINGING,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PhaseMode::Static => "3-phase static",
+            PhaseMode::Oscillating => "3-phase oscillating",
+            PhaseMode::TwoPhase => "2-phase (legacy)",
+        }
+    }
+
+    pub fn next(self) -> Self {
         match self {
             PhaseMode::Static => PhaseMode::Oscillating,
-            PhaseMode::Oscillating => PhaseMode::Static,
+            PhaseMode::Oscillating => PhaseMode::TwoPhase,
+            PhaseMode::TwoPhase => PhaseMode::Static,
         }
     }
 }
@@ -193,20 +262,25 @@ pub fn build_encode_uniforms(
         source_size: [active_samples as f32, h as f32],
         output_size: [padded as f32, h as f32],
         frame_phase,
-        chroma_mod_freq: CHROMA_MOD_FREQ,
+        chroma_mod_freq: phase_mode.chroma_mod_freq(),
         source_uv: [
             padded as f32 / active_samples as f32,
             -(MARGIN_SAMPLES as f32) / active_samples as f32,
         ],
         merge_fields: phase_mode.merge_fields(),
-        _pad0: [0.0; 3],
+        two_phase: phase_mode.two_phase_flag(),
+        _pad0: [0.0; 2],
         mix_row0: COMPOSITE_MIX_ROW0,
         mix_row1: COMPOSITE_MIX_ROW1,
         mix_row2: COMPOSITE_MIX_ROW2,
     }
 }
 
-pub fn build_decode_uniforms(active_samples: u32, h: u32) -> NtscDecodeUniforms {
+pub fn build_decode_uniforms(
+    active_samples: u32,
+    h: u32,
+    phase_mode: PhaseMode,
+) -> NtscDecodeUniforms {
     let padded = composite_width_padded(active_samples);
     NtscDecodeUniforms {
         source_size: [padded as f32, h as f32],
@@ -215,9 +289,9 @@ pub fn build_decode_uniforms(active_samples: u32, h: u32) -> NtscDecodeUniforms 
             MARGIN_SAMPLES as f32 / padded as f32,
         ],
         gamma_exp: 1.1,
-        anti_ringing: ANTI_RINGING,
+        anti_ringing: phase_mode.anti_ringing(),
         chroma_scale: CHROMA_SCALE_3PHASE,
-        _pad0: 0.0,
+        two_phase: phase_mode.two_phase_flag(),
     }
 }
 

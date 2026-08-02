@@ -25,6 +25,9 @@ struct ImageResources {
     active_samples: u32,
     source_path: PathBuf,
     encode_uniform_buffer: wgpu::Buffer,
+    // Rewritten every frame alongside the encode uniform: the phase mode
+    // picks the reconstruction filter pair, and it can change at runtime.
+    decode_uniform_buffer: wgpu::Buffer,
     // Stage-1 resample uniform (decoded_size, target_size = (line_width,
     // block_height)) - written every frame in render() since it depends on
     // the current window size.
@@ -420,7 +423,7 @@ impl Gpu {
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 });
 
-        let decode_uniforms = build_decode_uniforms(active_samples, height);
+        let decode_uniforms = build_decode_uniforms(active_samples, height, self.phase_mode);
         let decode_uniform_buffer =
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -510,6 +513,7 @@ impl Gpu {
             active_samples,
             source_path: path.clone(),
             encode_uniform_buffer,
+            decode_uniform_buffer,
             resample_uniform_buffer,
             decoded_width,
             encode_bind_group,
@@ -634,6 +638,14 @@ impl Gpu {
             &image.encode_uniform_buffer,
             0,
             bytes_of(&encode_uniforms),
+        );
+
+        let decode_uniforms =
+            build_decode_uniforms(image.active_samples, image.height, self.phase_mode);
+        self.queue.write_buffer(
+            &image.decode_uniform_buffer,
+            0,
+            bytes_of(&decode_uniforms),
         );
 
         if let Some(line_texture) = line_texture {
@@ -1270,11 +1282,8 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
-                gpu.phase_mode = gpu.phase_mode.toggled();
-                window.set_title(match gpu.phase_mode {
-                    uniforms::PhaseMode::Static => "NTSC Viewer - phase: static",
-                    uniforms::PhaseMode::Oscillating => "NTSC Viewer - phase: oscillating",
-                });
+                gpu.phase_mode = gpu.phase_mode.next();
+                window.set_title(&format!("NTSC Viewer - {}", gpu.phase_mode.label()));
                 window.request_redraw();
             }
             WindowEvent::KeyboardInput {

@@ -119,8 +119,9 @@ struct Gpu {
     start_time: Instant,
     /// Which presentation chain runs after the NTSC decode. Toggled with F7.
     output_mode: OutputMode,
-    /// Whether the chroma artifacting sits still or crawls frame to frame.
-    /// Toggled at runtime with F8.
+    /// The subcarrier cadence (F6) and whether the chroma artifacting sits
+    /// still or crawls frame to frame (F8). Independent axes - any of the four
+    /// combinations is selectable.
     phase_mode: uniforms::PhaseMode,
 }
 
@@ -368,7 +369,7 @@ impl Gpu {
             line_texture: None,
             start_time: Instant::now(),
             output_mode: OutputMode::Resample,
-            phase_mode: uniforms::PhaseMode::Static,
+            phase_mode: uniforms::PhaseMode::DEFAULT,
         }
     }
 
@@ -1367,6 +1368,20 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::F6),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                gpu.phase_mode = gpu.phase_mode.toggle_subcarrier();
+                window.set_title(&format!("NTSC Viewer - {}", gpu.phase_mode.label()));
+                window.request_redraw();
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
                         physical_key: PhysicalKey::Code(KeyCode::F7),
                         state: ElementState::Pressed,
                         repeat: false,
@@ -1388,7 +1403,7 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
-                gpu.phase_mode = gpu.phase_mode.next();
+                gpu.phase_mode = gpu.phase_mode.toggle_field();
                 window.set_title(&format!("NTSC Viewer - {}", gpu.phase_mode.label()));
                 window.request_redraw();
             }

@@ -167,9 +167,13 @@ fn fs_main(input: VertOut) -> @location(0) vec4<f32> {
     signal += textureSample(t_source, s_source, input.uv).xyz * w_center;
     signal = signal / wsum;
 
-    signal.x = clamp(signal.x, 0.0, 1.0);
-
+    // Both of these belong to the 3-phase path only: the pre-clamp is what the
+    // reference shader applies ahead of its anti-ringing step, and the 2-phase
+    // pipeline had neither. Clipping the filtered luma there would crush the
+    // overshoot its wider, un-anti-ringed filters are supposed to produce.
     if (uniforms.anti_ringing > 0.05) {
+        signal.x = clamp(signal.x, 0.0, 1.0);
+
         // Bound the filtered luma by the clean source luma (carried in alpha
         // by the encode pass) at +/-1 and +/-2 source pixels. One source pixel
         // is 4 composite samples in Native encode mode; in FixedGrid mode the

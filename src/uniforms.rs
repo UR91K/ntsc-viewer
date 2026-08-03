@@ -28,15 +28,30 @@ pub const CHROMA_SCALE_3PHASE: f32 = 1.0;
 // much chroma bleeds into luma (FRINGING) during composite encode. 0.0 turns
 // the corresponding bleed off (closer to S-Video); 1.0 is full composite
 // cross-talk.
-pub const ARTIFACTING: f32 = 1.0;
-pub const FRINGING: f32 = 1.0;
+//
+// These are per-subcarrier, not global. The 3-phase pipeline runs them at
+// ntsc-adaptive's full 1.0; the 2-phase pipeline ran at 0.5, and that halved
+// cross-talk is a large part of why its output looks softer and less rainbowed
+// - so [`Subcarrier::TwoPhase`] keeps its own value rather than inheriting the
+// 3-phase one.
+pub const ARTIFACTING_3PHASE: f32 = 1.0;
+pub const FRINGING_3PHASE: f32 = 1.0;
+pub const ARTIFACTING_2PHASE: f32 = 0.5;
+pub const FRINGING_2PHASE: f32 = 0.5;
 
 const BRIGHTNESS: f32 = 1.0;
 const SATURATION: f32 = 1.0;
 
-const COMPOSITE_MIX_ROW0: [f32; 4] = [BRIGHTNESS, FRINGING, FRINGING, 0.0];
-const COMPOSITE_MIX_ROW1: [f32; 4] = [ARTIFACTING, 2.0 * SATURATION, 0.0, 0.0];
-const COMPOSITE_MIX_ROW2: [f32; 4] = [ARTIFACTING, 0.0, 2.0 * SATURATION, 0.0];
+/// The 3x3 composite cross-talk matrix, as three vec4 rows (the 4th component
+/// is padding). `artifacting` is the luma->chroma leak, `fringing` the
+/// chroma->luma one.
+const fn composite_mix(artifacting: f32, fringing: f32) -> [[f32; 4]; 3] {
+    [
+        [BRIGHTNESS, fringing, fringing, 0.0],
+        [artifacting, 2.0 * SATURATION, 0.0, 0.0],
+        [artifacting, 0.0, 2.0 * SATURATION, 0.0],
+    ]
+}
 
 /// Fixed composite-sample density ceiling, independent of source resolution.
 ///
@@ -162,58 +177,77 @@ pub fn composite_width_padded(active_samples: u32) -> u32 {
 const _: () = assert!(std::mem::size_of::<NtscEncodeUniforms>() == 96);
 const _: () = assert!(std::mem::size_of::<NtscDecodeUniforms>() == 32);
 
-/// Which NTSC subcarrier cadence the pipeline runs, and how it treats the two
-/// field phases.
+/// Which NTSC subcarrier cadence the pipeline runs.
 ///
-/// The first two are 3-phase (2pi/3 per scanline, 3-line cycle, 6 composite
-/// samples per subcarrier cycle) and differ only in field merging. [`TwoPhase`]
-/// is the pre-3-phase pipeline: a coarser subcarrier and a much wider chroma
-/// reconstruction filter, which is what made 1-pixel dither fuse into flat
-/// color. Those two are not independent knobs - each decode filter pair is
-/// designed for one samples-per-cycle ratio, so the subcarrier, the line/frame
-/// cadence, and the filter taps all switch together.
-///
-/// [`TwoPhase`]: PhaseMode::TwoPhase
+/// Not a single knob but a bundle: each decode filter pair is designed for one
+/// samples-per-subcarrier-cycle ratio, so the subcarrier frequency, the
+/// per-scanline/per-frame cadence, the filter taps, the cross-talk strength and
+/// the anti-ringing setting all switch together.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PhaseMode {
-    /// ntsc-adaptive `ntsc_fields` = Auto/merge: encode each fragment at
-    /// *both* field phases and average. The result no longer depends on
-    /// `frame_phase` at all, so the artifacting pattern sits still.
-    Static,
-    /// 3-phase without merging: encode only at the current `frame_phase`,
-    /// which flips at [`NTSC_PHASE_FLIP_HZ`]. The two frames sit 2pi/3 apart,
-    /// so the artifacting rotates in hue rather than inverting.
-    Oscillating,
-    /// The original 2-phase pipeline: pi per scanline on a 2-line cycle, pi
-    /// per frame (so alternate frames are exact chroma inversions - a much
-    /// stronger crawl than [`Oscillating`]), the 7.5-samples/cycle
-    /// subcarrier, the 32-tap reconstruction filters, and no anti-ringing.
-    /// Never merges - merging is a 3-phase-only feature in the reference
-    /// shader.
-    ///
-    /// [`Oscillating`]: PhaseMode::Oscillating
+pub enum Subcarrier {
+    /// ntsc-adaptive's 3-phase path: 2pi/3 per scanline on a 3-line cycle, 6
+    /// composite samples per subcarrier cycle, 24-tap reconstruction filters,
+    /// full cross-talk and anti-ringing enabled.
+    ThreePhase,
+    /// The pre-3-phase pipeline: pi per scanline on a 2-line cycle, the
+    /// 7.5-samples/cycle subcarrier, the 32-tap reconstruction filters, half
+    /// cross-talk and no anti-ringing. Its much wider chroma filter is what
+    /// made 1-pixel dither fuse into flat color.
     TwoPhase,
 }
 
+/// How the two field phases are combined.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FieldMode {
+    /// ntsc-adaptive `ntsc_fields` = Auto/merge: encode each fragment at
+    /// *both* field phases and average. The result no longer depends on
+    /// `frame_phase` at all, so the artifacting pattern sits still.
+    ///
+    /// The two phases sit `step` apart, so how much survives the average
+    /// depends on the subcarrier: 2pi/3 in 3-phase leaves a static residue,
+    /// while 2-phase's pi makes the two exact inversions, cancelling the
+    /// cross-talk outright (an S-Video-like image).
+    Merged,
+    /// Encode only at the current `frame_phase`, which flips at
+    /// [`NTSC_PHASE_FLIP_HZ`], so the artifacting animates: a 120-degree hue
+    /// rotation in 3-phase, a full chroma inversion (much stronger crawl) in
+    /// 2-phase.
+    Oscillating,
+}
+
+/// The two phase axes, freely combinable. [`Subcarrier`] picks the signal
+/// cadence and its matching filters; [`FieldMode`] picks whether the result
+/// sits still or crawls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PhaseMode {
+    pub subcarrier: Subcarrier,
+    pub field: FieldMode,
+}
+
 impl PhaseMode {
+    pub const DEFAULT: Self = PhaseMode {
+        subcarrier: Subcarrier::ThreePhase,
+        field: FieldMode::Merged,
+    };
+
     fn merge_fields(self) -> f32 {
-        match self {
-            PhaseMode::Static => 1.0,
-            PhaseMode::Oscillating | PhaseMode::TwoPhase => 0.0,
+        match self.field {
+            FieldMode::Merged => 1.0,
+            FieldMode::Oscillating => 0.0,
         }
     }
 
     fn two_phase_flag(self) -> f32 {
-        match self {
-            PhaseMode::TwoPhase => 1.0,
-            _ => 0.0,
+        match self.subcarrier {
+            Subcarrier::TwoPhase => 1.0,
+            Subcarrier::ThreePhase => 0.0,
         }
     }
 
     fn chroma_mod_freq(self) -> f32 {
-        match self {
-            PhaseMode::TwoPhase => CHROMA_MOD_FREQ_2PHASE,
-            _ => CHROMA_MOD_FREQ,
+        match self.subcarrier {
+            Subcarrier::TwoPhase => CHROMA_MOD_FREQ_2PHASE,
+            Subcarrier::ThreePhase => CHROMA_MOD_FREQ,
         }
     }
 
@@ -221,31 +255,52 @@ impl PhaseMode {
     /// weren't designed against one - keep it off so 2-phase reproduces the
     /// old output rather than a sharpened version of it.
     fn anti_ringing(self) -> f32 {
-        match self {
-            PhaseMode::TwoPhase => 0.0,
-            _ => ANTI_RINGING,
+        match self.subcarrier {
+            Subcarrier::TwoPhase => 0.0,
+            Subcarrier::ThreePhase => ANTI_RINGING,
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            PhaseMode::Static => "3-phase static",
-            PhaseMode::Oscillating => "3-phase oscillating",
-            PhaseMode::TwoPhase => "2-phase (legacy)",
+    fn composite_mix(self) -> [[f32; 4]; 3] {
+        match self.subcarrier {
+            Subcarrier::TwoPhase => composite_mix(ARTIFACTING_2PHASE, FRINGING_2PHASE),
+            Subcarrier::ThreePhase => composite_mix(ARTIFACTING_3PHASE, FRINGING_3PHASE),
         }
     }
 
-    pub fn next(self) -> Self {
-        match self {
-            PhaseMode::Static => PhaseMode::Oscillating,
-            PhaseMode::Oscillating => PhaseMode::TwoPhase,
-            PhaseMode::TwoPhase => PhaseMode::Static,
-        }
+    pub fn label(self) -> String {
+        let subcarrier = match self.subcarrier {
+            Subcarrier::ThreePhase => "3-phase",
+            Subcarrier::TwoPhase => "2-phase",
+        };
+        let field = match self.field {
+            FieldMode::Merged => "merged",
+            FieldMode::Oscillating => "oscillating",
+        };
+        format!("{subcarrier} {field}")
+    }
+
+    /// F8: merged <-> oscillating, leaving the subcarrier alone.
+    pub fn toggle_field(self) -> Self {
+        let field = match self.field {
+            FieldMode::Merged => FieldMode::Oscillating,
+            FieldMode::Oscillating => FieldMode::Merged,
+        };
+        PhaseMode { field, ..self }
+    }
+
+    /// F6: 3-phase <-> 2-phase, leaving the field mode alone.
+    pub fn toggle_subcarrier(self) -> Self {
+        let subcarrier = match self.subcarrier {
+            Subcarrier::ThreePhase => Subcarrier::TwoPhase,
+            Subcarrier::TwoPhase => Subcarrier::ThreePhase,
+        };
+        PhaseMode { subcarrier, ..self }
     }
 }
 
 /// Which of the two field phase positions (0 or 1) a given moment in time
-/// falls on. Only affects the output in [`PhaseMode::Oscillating`].
+/// falls on. Only affects the output in [`FieldMode::Oscillating`].
 pub fn frame_phase_at(elapsed_ms: f64) -> f32 {
     let elapsed_seconds = (elapsed_ms * 0.001) as f32;
     (elapsed_seconds * NTSC_PHASE_FLIP_HZ).floor().rem_euclid(2.0)
@@ -258,6 +313,7 @@ pub fn build_encode_uniforms(
     phase_mode: PhaseMode,
 ) -> NtscEncodeUniforms {
     let padded = composite_width_padded(active_samples);
+    let [mix_row0, mix_row1, mix_row2] = phase_mode.composite_mix();
     NtscEncodeUniforms {
         source_size: [active_samples as f32, h as f32],
         output_size: [padded as f32, h as f32],
@@ -270,9 +326,9 @@ pub fn build_encode_uniforms(
         merge_fields: phase_mode.merge_fields(),
         two_phase: phase_mode.two_phase_flag(),
         _pad0: [0.0; 2],
-        mix_row0: COMPOSITE_MIX_ROW0,
-        mix_row1: COMPOSITE_MIX_ROW1,
-        mix_row2: COMPOSITE_MIX_ROW2,
+        mix_row0,
+        mix_row1,
+        mix_row2,
     }
 }
 

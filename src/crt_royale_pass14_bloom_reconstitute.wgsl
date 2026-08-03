@@ -10,13 +10,10 @@
 // tex2 = BRIGHTPASS (pass 12), linear
 // tex3 = MASKED_SCANLINES (pass 11), linear
 //
-// Since pass 15 is out of scope, this is the last pass, so it also picks up the
-// two things pass 15 does that aren't tied to its curvature machinery:
+// Since pass 15 is out of scope, this is the last pass, so it also picks up one
+// thing pass 15 does that isn't tied to its curvature machinery. (Its border
+// vignette is the other, but that now runs in pass 4 - see the note there.)
 //
-//  - The border vignette, which is on at crt-royale's defaults. In pass 15 the
-//    dim is applied to `video_uv`, which equals the plain tex_uv whenever
-//    curvature is off and overscan is 1.0 - i.e. always here, since neither is
-//    ported.
 //  - The LAST_PASS `pow(rgb, 1/lcd_gamma)` encode. This writes linear and lets
 //    the sRGB render target encode instead, which is the same thing at
 //    lcd_gamma = 2.2; the pow() below corrects for any other value and is an
@@ -30,10 +27,6 @@ struct Pass14Vert {
     @location(3) bloom_tex_uv: vec2<f32>,
     @location(4) @interpolate(flat) bloom_dxdy: vec2<f32>,
     @location(5) @interpolate(flat) bloom_sigma_runtime: f32,
-    /// Screen position for the border dim. The reference declares this varying
-    /// too, then shadows it with a local of the same name and never writes it -
-    /// another artifact of its `const` macro expanding to nothing.
-    @location(6) video_uv: vec2<f32>,
 }
 
 @vertex
@@ -42,7 +35,6 @@ fn vs_main(@builtin(vertex_index) i: u32) -> Pass14Vert {
     var out: Pass14Vert;
     out.pos = base.pos;
     // video_size == texture_size for FBO passes, so these are all identity.
-    out.video_uv = base.uv;
     out.scanline_tex_uv = base.uv;
     out.halation_tex_uv = base.uv;
     out.brightpass_tex_uv = base.uv;
@@ -76,12 +68,11 @@ fn fs_main(in: Pass14Vert) -> @location(0) vec4<f32> {
         global.levels_contrast * textureSample(tex1, samp_linear, in.halation_tex_uv).rgb;
     let final_bloom = mix(phosphor_bloom, diffusion_color, global.diffusion_weight);
 
-    // Dim the borders. The viewport is the letterboxed image rect, so this
-    // tracks the picture's edges rather than the window's.
-    let geom_aspect = get_aspect_vector(params.output_size.x / params.output_size.y);
-    let final_color = final_bloom * get_border_dim_factor(in.video_uv, geom_aspect);
+    // The border dim used to be applied here. It now runs in pass 4, at the
+    // head of the chain, so it dims the beam instead of the finished picture -
+    // see the note on border_dim() there.
 
     // No-op at lcd_gamma = 2.2 - see the note at the top of this file.
-    let encoded = pow(max(final_color, vec3<f32>(0.0)), vec3<f32>(2.2 / global.lcd_gamma));
+    let encoded = pow(max(final_bloom, vec3<f32>(0.0)), vec3<f32>(2.2 / global.lcd_gamma));
     return vec4<f32>(encoded, 1.0);
 }

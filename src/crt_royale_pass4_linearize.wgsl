@@ -24,6 +24,10 @@ struct Pass4Vert {
     @builtin(position) pos: vec4<f32>,
     @location(0) tex_uv: vec2<f32>,
     @location(1) uv_step: vec2<f32>,
+    /// Screen position for the border dim, un-nudged (see `tex_uv` below).
+    /// This pass runs at 1:1 over the picture, so it matches the `video_uv`
+    /// pass 15 - and previously pass 14 - would have used.
+    @location(2) video_uv: vec2<f32>,
 }
 
 @vertex
@@ -35,7 +39,30 @@ fn vs_main(@builtin(vertex_index) i: u32) -> Pass4Vert {
     // texel boundaries.
     out.tex_uv = base.uv * 1.00001;
     out.uv_step = params.source_size.zw;
+    out.video_uv = base.uv;
     return out;
+}
+
+/// The border vignette, moved here from pass 14 (where the reference's pass 15
+/// puts it) so it dims the beam rather than the finished picture.
+///
+/// Applied at the end of the chain it was a plain multiply over an image whose
+/// glow had already been computed at full strength, so it scaled the bloom's
+/// amplitude while preserving its size and shape - which reads as black paint
+/// over the edges rather than as light falling off. Everything downstream of
+/// this pass is nonlinear in intensity: beam width and beam shape are power
+/// laws of it (get_gaussian_sigma / get_generalized_gaussian_beta), and the
+/// brightpass thresholds on it. Dimming here means the edges get a narrower,
+/// sharper spot that blooms less, and lets glow from the bright interior spill
+/// outward into the dark border. Reaching true black is now correct rather
+/// than wrong: an unlit pixel drives no beam, so it emits nothing at all.
+///
+/// The falloff itself is unchanged - same get_border_dim_factor, same
+/// border_size/darkness/compress - so this move is the only variable. The
+/// aspect comes from viewport_size, which is what pass 14's output_size was.
+fn border_dim(video_uv: vec2<f32>) -> f32 {
+    let geom_aspect = get_aspect_vector(params.viewport_size.x / params.viewport_size.y);
+    return get_border_dim_factor(video_uv, geom_aspect);
 }
 
 @fragment
@@ -63,8 +90,8 @@ fn fs_main(in: Pass4Vert) -> @location(0) vec4<f32> {
         let line_num_last = floor(curr_line_texel - under_half);
         let wrong_field = gmod(line_num_last + field_offset, modulus);
         let color = mix(curr_line, interpolated_line, vec3<f32>(wrong_field));
-        return vec4<f32>(color, 1.0);
+        return vec4<f32>(color * border_dim(in.video_uv), 1.0);
     }
 
-    return vec4<f32>(tex2D_linearize(in.tex_uv), 1.0);
+    return vec4<f32>(tex2D_linearize(in.tex_uv) * border_dim(in.video_uv), 1.0);
 }

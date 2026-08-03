@@ -192,7 +192,8 @@ fn get_convergence_offsets_y_vector() -> vec3<f32> {
 // The rest of pass 15 - screen curvature, the 12-tap antialiasing that only
 // matters once curvature or overscan breaks the 1:1 pixel/texel mapping - isn't
 // ported. The border dim is, because it's the one part of that pass that's on
-// at crt-royale's defaults. Pass 14 applies it.
+// at crt-royale's defaults. Pass 4 applies it - at the head of the chain
+// rather than the tail, so it dims the beam and not the finished picture.
 
 /// The widest aspect ratio the geometry code will honour.
 const geom_max_aspect_ratio: f32 = 4.0 / 3.0;

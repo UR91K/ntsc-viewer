@@ -1,3 +1,4 @@
+mod royale;
 mod uniforms;
 
 use std::path::PathBuf;
@@ -19,6 +20,35 @@ const BLIT_SHADER: &str = include_str!("gpu_renderer_blit.wgsl");
 const VRESAMPLE_SHADER: &str = include_str!("gpu_renderer_ntsc_vresample.wgsl");
 const SMOOTH_RESAMPLE_SHADER: &str = include_str!("gpu_renderer_ntsc_resample_smooth.wgsl");
 
+/// Which chain turns the decoded NTSC signal into on-screen pixels. Toggled at
+/// runtime with F7.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OutputMode {
+    /// The Lanczos resample chain (blit -> vresample, or the single smooth
+    /// pass): reconstructs the decoded waveform straight to the target
+    /// resolution, keeping scanlines as discrete blocks.
+    Resample,
+    /// The crt-royale display simulation (passes 4-14), which does its own
+    /// scaling to the viewport and models the beam and phosphor mask instead.
+    Royale,
+}
+
+impl OutputMode {
+    fn label(self) -> &'static str {
+        match self {
+            OutputMode::Resample => "lanczos resample",
+            OutputMode::Royale => "crt-royale",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            OutputMode::Resample => OutputMode::Royale,
+            OutputMode::Royale => OutputMode::Resample,
+        }
+    }
+}
+
 struct ImageResources {
     width: u32,
     height: u32,
@@ -38,6 +68,13 @@ struct ImageResources {
     blit_bind_group: wgpu::BindGroup,
     composite_view: wgpu::TextureView,
     decoded_view: wgpu::TextureView,
+    /// A non-sRGB view of the same texture, for crt-royale pass 4. The decode
+    /// pass writes linear light into an sRGB target, so an sRGB view reads back
+    /// linear light - but pass 4 undoes CRT gamma with `pow(rgb, crt_gamma)`,
+    /// which wants the display-referred value that's actually stored. Reading
+    /// through Rgba8Unorm skips the hardware's sRGB decode and hands it exactly
+    /// that.
+    decoded_linear_view: wgpu::TextureView,
     // Kept solely so the F9 debug dump can copy it back to the CPU.
     decoded_texture: wgpu::Texture,
 }
@@ -75,9 +112,13 @@ struct Gpu {
     vresample_pipeline_capture: wgpu::RenderPipeline,
     smooth_pipeline_capture: wgpu::RenderPipeline,
 
+    royale: royale::Royale,
+
     image: Option<ImageResources>,
     line_texture: Option<LineTexture>,
     start_time: Instant,
+    /// Which presentation chain runs after the NTSC decode. Toggled with F7.
+    output_mode: OutputMode,
     /// Whether the chroma artifacting sits still or crawls frame to frame.
     /// Toggled at runtime with F8.
     phase_mode: uniforms::PhaseMode,
@@ -298,6 +339,13 @@ impl Gpu {
             wgpu::TextureFormat::Rgba8UnormSrgb,
         );
 
+        let royale = royale::Royale::new(
+            &device,
+            &queue,
+            surface_format,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+
         Self {
             device,
             queue,
@@ -315,9 +363,11 @@ impl Gpu {
             smooth_pipeline,
             vresample_pipeline_capture,
             smooth_pipeline_capture,
+            royale,
             image: None,
             line_texture: None,
             start_time: Instant::now(),
+            output_mode: OutputMode::Resample,
             phase_mode: uniforms::PhaseMode::Static,
         }
     }
@@ -410,9 +460,17 @@ impl Gpu {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            // Rgba8Unorm is view-compatible with Rgba8UnormSrgb; declaring it
+            // here is what lets `decoded_linear_view` below skip the sRGB
+            // decode on read.
+            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
         });
         let decoded_view = decoded_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let decoded_linear_view = decoded_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("decoded_linear_view"),
+            format: Some(wgpu::TextureFormat::Rgba8Unorm),
+            ..Default::default()
+        });
 
         let encode_uniforms = build_encode_uniforms(active_samples, height, 0.0, self.phase_mode);
         let encode_uniform_buffer =
@@ -521,6 +579,7 @@ impl Gpu {
             blit_bind_group,
             composite_view,
             decoded_view,
+            decoded_linear_view,
             decoded_texture,
         });
     }
@@ -608,11 +667,13 @@ impl Gpu {
         target_is_capture: bool,
     ) {
         let image_height = self.image.as_ref().unwrap().height;
+        let royale_mode = self.output_mode == OutputMode::Royale;
 
         // Below 1 output pixel per source scanline there's no discrete line
         // left to preserve - skip the hard-block/two-pass path and fall back
         // to a single smooth resample (both axes downscaling normally).
-        let use_two_pass = viewport.3 / image_height as f32 >= 1.0;
+        // Irrelevant under crt-royale, which owns its own scaling.
+        let use_two_pass = !royale_mode && viewport.3 / image_height as f32 >= 1.0;
 
         if use_two_pass {
             let line_width = (viewport.2.ceil() as u32).max(1);
@@ -648,7 +709,10 @@ impl Gpu {
             bytes_of(&decode_uniforms),
         );
 
-        if let Some(line_texture) = line_texture {
+        if royale_mode {
+            // The royale chain reads the decoded texture directly and needs no
+            // resample uniforms.
+        } else if let Some(line_texture) = line_texture {
             // Stage 1: decoded texture -> line_texture (horizontal Lanczos,
             // vertical hard row selection).
             let stage1_uniforms = build_resample_uniforms(
@@ -736,6 +800,21 @@ impl Gpu {
             pass.set_pipeline(&self.decode_pipeline);
             pass.set_bind_group(0, &image.decode_bind_group, &[]);
             pass.draw(0..3, 0..1);
+        }
+
+        if royale_mode {
+            self.royale.draw(
+                &self.device,
+                &self.queue,
+                encoder,
+                &image.decoded_linear_view,
+                (image.decoded_width, image.height),
+                image.width,
+                target_view,
+                viewport,
+                target_is_capture,
+            );
+            return;
         }
 
         if let Some(line_texture) = line_texture {
@@ -1010,6 +1089,19 @@ impl Gpu {
             p.set_file_name(format!("{stem}_line.png"));
             self.dump_texture_png(&tex, w, h, &p);
         }
+
+        // With eleven chained royale passes, dumping every intermediate is the
+        // only practical way to localise a bad port to a single pass.
+        let royale_dumps: Vec<_> = self
+            .royale
+            .debug_targets()
+            .map(|(name, tex, w, h)| (name, tex.clone(), w, h))
+            .collect();
+        for (name, tex, w, h) in royale_dumps {
+            let mut p = source_path.clone();
+            p.set_file_name(format!("{stem}_royale_{name}.png"));
+            self.dump_texture_png(&tex, w, h, &p);
+        }
     }
 
     /// the current window's letterboxed resolution, and saves each as a PNG
@@ -1271,6 +1363,20 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 gpu.capture_phase_pngs();
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(KeyCode::F7),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                gpu.output_mode = gpu.output_mode.next();
+                window.set_title(&format!("NTSC Viewer - {}", gpu.output_mode.label()));
+                window.request_redraw();
             }
             WindowEvent::KeyboardInput {
                 event:

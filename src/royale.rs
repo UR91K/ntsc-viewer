@@ -55,7 +55,7 @@ const LAST: usize = PASS_COUNT - 1;
 /// `mask_sample_mode_desired = 0` nothing ever reads the 512x512 "large"
 /// variant, so it isn't embedded.
 const MASK_LUT_SLOT_SMALL: &[u8] = include_bytes!(
-    "../crt-reference/TileableLinearSlotMaskTall15Wide9And4d5Horizontal9d14VerticalSpacingResizeTo64.png"
+    "../textures/1slotmask.png"
 );
 
 /// The .slangp fixes pass 6 at an absolute size: low enough to blur
@@ -71,9 +71,7 @@ const MASK_RESIZE_SRC_LUT_WIDTH: u32 = 64;
 
 /// Wraps `pass_src` in the shared prelude. Used both by pipeline creation and
 /// by `tests/shaders_validate.rs`, so validation sees what wgpu compiles.
-pub fn royale_shader_source(pass_src: &str) -> String {
-    format!("{COMMON_SHADER}\n{pass_src}")
-}
+pub fn royale_shader_source(pass_src: &str) -> String {format!("{COMMON_SHADER}\n{pass_src}")}
 
 /// Returns the pass sources paired with their names. Only `tests/` uses this -
 /// it includes this file with `#[path]`, which compiles as its own crate, so

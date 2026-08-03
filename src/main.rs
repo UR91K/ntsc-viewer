@@ -1,3 +1,8 @@
+// Release builds link as a Windows GUI app so double-clicking the exe doesn't
+// spawn a console window. Debug builds keep the console subsystem so `cargo
+// run` behaves normally.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod royale;
 mod uniforms;
 
@@ -368,7 +373,7 @@ impl Gpu {
             image: None,
             line_texture: None,
             start_time: Instant::now(),
-            output_mode: OutputMode::Resample,
+            output_mode: OutputMode::Royale,
             phase_mode: uniforms::PhaseMode::DEFAULT,
         }
     }
@@ -1428,7 +1433,29 @@ impl ApplicationHandler for App {
     }
 }
 
+/// A GUI-subsystem process gets no console of its own, so the dump/capture
+/// messages would vanish when the viewer is started from a shell. Attaching to
+/// the parent's console gives them somewhere to go; it fails harmlessly when
+/// there is no parent console (launched from Explorer), which is exactly the
+/// case where we want no console at all.
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console();
+
     let event_loop = EventLoop::new().unwrap();
     event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
     let mut app = App::new();

@@ -227,7 +227,7 @@ pub struct PhaseMode {
 impl PhaseMode {
     pub const DEFAULT: Self = PhaseMode {
         subcarrier: Subcarrier::ThreePhase,
-        field: FieldMode::Merged,
+        field: FieldMode::Oscillating,
     };
 
     fn merge_fields(self) -> f32 {

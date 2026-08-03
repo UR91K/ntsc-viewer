@@ -7,8 +7,15 @@ edition = "2021"
 winit = "0.30"
 wgpu = "27"
 pollster = "0.4"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 bytemuck = { version = "1.24", features = ["derive"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
 
 [dev-dependencies]
 naga = { version = "27", features = ["wgsl-in"] }
